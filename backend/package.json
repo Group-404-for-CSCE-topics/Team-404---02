@@ -1,0 +1,31 @@
+{
+  "name": "mercydrones-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AWS infrastructure for MercyDrones (see docs/backend-plan.md)",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "node --test --import tsx test/*.test.ts",
+    "synth": "cdk synth",
+    "deploy": "cdk deploy",
+    "destroy": "cdk destroy",
+    "register-drone": "tsx scripts/register-drone.ts",
+    "deregister-drone": "tsx scripts/deregister-drone.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.277.0",
+    "constructs": "^10.8.1"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-iot": "^3.1172.0",
+    "@aws-sdk/client-iot-data-plane": "^3.1172.0",
+    "@types/node": "^22.20.5",
+    "aws-cdk": "^2.1149.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "app": "npx tsx bin/mercydrones.ts",
+  "watch": { "include": ["bin/**", "lib/**"] },
+  "context": {
+    "incidentId": "default",
+    "monthlyBudgetUsd": 25
+  }
+}
