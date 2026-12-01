@@ -4,12 +4,13 @@ Phase 1 of [docs/backend-plan.md](../docs/backend-plan.md). One stack, `MercyDro
 
 | What | Resources |
 |---|---|
-| Sign-in | Cognito User Pool (self sign-up with an emailed code, Lite plan; the team code in `/mercydrones/team-code` makes a new account a pilot), `pilot` and `responder` groups, an Identity Pool that maps each group to an IAM role |
+| Sign-in | Cognito User Pool (self sign-up with an emailed code, Lite plan; team codes made in the app, or the legacy one in `/mercydrones/team-code`, give a new account its role), `incident_commander`, `field_commander`, `pilot` and `responder` groups, an Identity Pool that maps each group to an IAM role |
 | Drone permissions | IoT policy `MercyDrones-drone`: a drone can only connect as itself and use its own topics and shadow |
 | App permissions | IoT policy `MercyDrones-app` (attached to each signed-in identity in Phase 2): watch only. No app user can publish commands over MQTT; commands go only through the drone-control API, which checks, logs and publishes them |
-| Data | DynamoDB on-demand tables `Annotations`, `IncidentLog`, `Detections`, `Devices` (point-in-time recovery on) |
+| Data | DynamoDB on-demand tables `Annotations`, `IncidentLog`, `Detections`, `Devices`, `Incidents`, `Missions`, `TeamCodes` (point-in-time recovery on) |
+| Incidents | Incidents API on the same HTTP API, own Lambda (`lambda/incidents`): incident clock, missions, shared map and log, roles and team codes; log group `/mercydrones/incidents` |
 | Cost alarm | $25/month AWS Budget emailing at $10 actual, $25 actual and $25 forecast |
-| Drone controller | HTTP API (Cognito sign-in) → Lambda that checks, publishes and logs every pilot command; `CommandLog` table; log group `/mercydrones/drone-control`; IoT rule that records drone acks; dashboard `MercyDrones-DroneControl` |
+| Drone controller | HTTP API (Cognito sign-in) → Lambda that checks, publishes and logs every pilot command; `CommandLog` and `DroneLocks` (Emergency takeover) tables; log group `/mercydrones/drone-control`; IoT rule that records drone acks; dashboard `MercyDrones-DroneControl` |
 
 Drones (IoT things + certificates) are **not** in the stack. The scripts below
 create them, so private keys never pass through CloudFormation.
@@ -111,9 +112,11 @@ may send commands (the API returns 403 for anyone else).
    needed (takes up to a minute to apply).
 
    Then anyone can create an account in the app (Controller → **Create
-   account**, confirmed with a code Cognito emails them). With the team code
-   they become a pilot; without it they can watch but not fly. A wrong code is
-   refused at sign-up. To make an existing account a pilot by hand:
+   account**, confirmed with a code Cognito emails them). With this code
+   they become a pilot. Commanders can also create expiring, single-role codes
+   in the app (Team tab), which is the better way; see "Roles, incidents and
+   missions". A wrong code is refused at sign-up. To make an existing account
+   a pilot by hand:
    ```bash
    aws cognito-idp admin-add-user-to-group --user-pool-id <UserPoolId> --username someone@example.com --group-name pilot
    ```
@@ -147,6 +150,73 @@ Logs Insights query for the log group:
 ```
 fields @timestamp, droneId, CommandType, summary, issuedByEmail
 | filter event = "drone_command"
+| sort @timestamp desc
+```
+
+## Roles, incidents and missions
+
+Who may do what (checked on the server for every request, against the
+caller's live Cognito groups, cached 30 s; `lambda/shared/roles.mjs`):
+
+| Action | Incident Commander | Field Commander | Pilot | Responder |
+|---|:-:|:-:|:-:|:-:|
+| See the incident, missions, map and log; add pins and boundaries | ✓ | ✓ | ✓ | ✓ |
+| Declare and close the incident | ✓ | | | |
+| Launch and end missions (needs an active incident) | ✓ (declares one if none) | ✓ | | |
+| Create and revoke team codes; switch people between Pilot and Responder | ✓ | ✓ | | |
+| Appoint and remove Field Commanders | ✓ | | | |
+| Fly drones | Emergency takeover | Emergency takeover | ✓ | |
+
+Accounts that signed up without a team code have no role and see no incident
+data (it includes where trapped people are). They can join later with a code
+on the app's Team tab (`POST /me/join`).
+
+### First Incident Commander
+
+The Incident Commander role is never handed out by the app. After deploying,
+make the first one with the CLI (the account must already exist):
+
+```bash
+aws cognito-idp admin-add-user-to-group --user-pool-id <UserPoolId> --username commander@example.com --group-name incident_commander
+```
+
+They can then appoint Field Commanders and create team codes in the app.
+To hand over command, add the new commander the same way and remove the old one:
+
+```bash
+aws cognito-idp admin-remove-user-from-group --user-pool-id <UserPoolId> --username old-commander@example.com --group-name incident_commander
+```
+
+### Incident clock
+
+`POST /incidents` (Incident Commander) declares an incident. Only one is
+active at a time: the `ACTIVE` item in `Incidents` is written in the same
+DynamoDB transaction, only if absent, so two commanders pressing at once get
+one incident and a 409. AWS stamps the start time. Every
+`GET /incidents/active` also returns `serverTimeMs`, and each phone corrects
+its clock with it, so every responder sees the same T+. Pins store their time
+of day and T+; log entries written by AWS carry T+ too.
+
+### Emergency takeover
+
+`POST /drones/{droneId}/takeover` (commanders) writes a lock in `DroneLocks`,
+sends `hover` at once, and from then on the drone accepts commands only from
+that commander; other pilots get a 409 naming who has control. The holder or
+any commander releases it with `DELETE /drones/{droneId}/takeover`. Both are
+logged in the incident log (takeover as urgent) and in CloudWatch.
+
+MQTT topics don't change with the declared incident: drones subscribe to
+`mercy/{incidentId}/…` when they start (`drone/link.py`, `-c incidentId=` at
+deploy). Each command row records the declared incident instead
+(`declaredIncidentId`).
+
+### Audit
+
+Logs Insights on `/mercydrones/incidents`:
+
+```
+fields @timestamp, event, byEmail, byRole, incidentId, target, from, to
+| filter ispresent(event)
 | sort @timestamp desc
 ```
 
@@ -199,7 +269,7 @@ intended for this prototype; switch `removalPolicy` in
 - Drone IDs (`SIM-01`, `MD-01`) are the thing name, the MQTT client ID and a
   topic level. Use letters, digits, `-` and `_` only.
 - People create their own accounts in the app (see "Drone controller"), or an
-  admin creates them in the Cognito console. Users in no group get responder
-  (watch-only) permissions.
+  admin creates them in the Cognito console. Users in no group have no team
+  role: they can sign in and see the drone list, but no incident data.
 - The app can't connect yet. Phase 2 adds `POST /me/iot-attach`, which attaches
   `MercyDrones-app` to each signed-in identity (IoT Core requires it, see plan §3).
