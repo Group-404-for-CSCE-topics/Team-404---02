@@ -690,6 +690,9 @@ struct StepIndicator: View {
                     }
                     Text(step.uppercased())
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .fixedSize()
                         .foregroundColor(done || current ? Theme.textPrimary : Theme.textSecondary)
                 }
                 if index < steps.count - 1 {
@@ -1191,9 +1194,11 @@ struct LogEntryRow: View {
         return entry.createdAt.formatted(date: today ? .omitted : .abbreviated, time: .standard)
     }
 
-    private var who: String {
+    /// Who did it, unless the detail already names them ("by ic@…", written by AWS).
+    private var who: String? {
         if entry.isMine { return "you" }
-        return entry.author ?? "other team"
+        guard let author = entry.author else { return "other team" }
+        return entry.detail.contains(author) ? nil : author
     }
 
     var body: some View {
@@ -1211,7 +1216,9 @@ struct LogEntryRow: View {
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundColor(Theme.textPrimary)
                 }
-                Text("\(entry.elapsedSeconds == nil ? "\(timeText) · " : "")\(who)\(entry.detail.isEmpty ? "" : " · \(entry.detail)")")
+                Text([entry.elapsedSeconds == nil ? timeText : nil, who, entry.detail.isEmpty ? nil : entry.detail]
+                        .compactMap { $0 }
+                        .joined(separator: " · "))
                     .font(.caption)
                     .foregroundColor(Theme.textSecondary)
             }
