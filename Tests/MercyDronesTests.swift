@@ -70,6 +70,29 @@ final class IncidentStoreTests: XCTestCase {
         XCTAssertEqual(stamp.date.timeIntervalSince(tap.addingTimeInterval(-30)), 0, accuracy: 1)
     }
 
+    /// A saved incident with one mission still marked active, as a phone may have it.
+    private func storeWithMission(incidentStatus: String) throws -> IncidentStore {
+        let json = """
+        {"incident":{"incidentId":"INC-2","name":"Test","type":"flood","status":"\(incidentStatus)",
+          "startedAt":"2026-12-01T17:06:20Z","origin":{"latitude":39.74,"longitude":-104.99}},
+         "missions":[{"missionId":"M-1","incidentId":"INC-2","type":"flood","name":"Flood search",
+           "area":{"boundaryId":"B6A197FB-E9F9-4F0D-9A37-BB52DE282352","name":"Area",
+                   "points":[{"latitude":1,"longitude":1},{"latitude":1,"longitude":2},{"latitude":2,"longitude":2}],
+                   "colorHex":1413706},
+           "droneIds":[],"noDrones":true,"launchedAt":"2026-12-01T17:08:07Z","status":"active"}],
+         "clockOffset":0}
+        """
+        let url = directory.appending(path: "incident.json")
+        try Data(json.utf8).write(to: url)
+        return IncidentStore(account: CloudAccount(), fileURL: url)
+    }
+
+    func testMissionsOfAClosedIncidentAreNotActive() throws {
+        XCTAssertEqual(try storeWithMission(incidentStatus: "active").activeMissions.map(\.missionId), ["M-1"])
+        // The incident closed but this phone still has the mission marked active: it must not show.
+        XCTAssertTrue(try storeWithMission(incidentStatus: "closed").activeMissions.isEmpty)
+    }
+
     func testNoIncidentStampHasNoTPlus() {
         let store = IncidentStore(account: CloudAccount(), fileURL: nil)
         XCTAssertNil(store.stamp().elapsedSeconds)

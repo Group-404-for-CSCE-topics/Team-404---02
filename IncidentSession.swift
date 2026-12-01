@@ -175,7 +175,12 @@ final class IncidentStore: ObservableObject {
 
     /// The active incident, if there is one.
     var active: Incident? { current?.isActive == true ? current : nil }
-    var activeMissions: [Mission] { missions.filter(\.isActive) }
+    /// Missions still running. None are, once their incident has closed, even
+    /// if this phone hasn't heard yet that the backend ended them.
+    var activeMissions: [Mission] {
+        guard let active else { return [] }
+        return missions.filter { $0.isActive && $0.incidentId == active.incidentId }
+    }
 
     /// Now, by AWS's clock.
     func now() -> Date { Date().addingTimeInterval(clockOffset) }
@@ -295,6 +300,9 @@ final class IncidentStore: ObservableObject {
         struct Reply: Decodable { let incident: Incident }
         let reply = try await account.api.send("POST", "incidents/\(active.incidentId.pathEscaped)/close", json: [:], as: Reply.self)
         current = reply.incident
+        save()
+        // Closing ends its missions on AWS; fetch them so this phone shows that too.
+        try? await refreshClosed(reply.incident.incidentId)
         await refresh()
     }
 

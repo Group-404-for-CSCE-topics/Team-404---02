@@ -221,7 +221,9 @@ struct StartIncidentSheet: View {
     }
 }
 
-/// The incident's missions, newest first. Commanders can end one.
+/// The incident's active missions, newest first. Commanders can end one; an
+/// ended mission leaves this list (its search area stays on the map, and the
+/// end is in Alerts & log).
 struct MissionsSection: View {
     @EnvironmentObject private var incidents: IncidentStore
     @EnvironmentObject private var account: CloudAccount
@@ -229,7 +231,7 @@ struct MissionsSection: View {
     @State private var message: String?
 
     private var missions: [Mission] {
-        incidents.missions.sorted { ($0.isActive ? 0 : 1, -$0.launchedAt.timeIntervalSince1970) < ($1.isActive ? 0 : 1, -$1.launchedAt.timeIntervalSince1970) }
+        incidents.activeMissions.sorted { $0.launchedAt > $1.launchedAt }
     }
 
     var body: some View {
@@ -250,20 +252,19 @@ struct MissionsSection: View {
     }
 
     @ViewBuilder private var list: some View {
-        SectionHeader(title: "Missions", trailing: "\(incidents.activeMissions.count) active")
+        SectionHeader(title: "Missions", trailing: "\(missions.count) active")
         ForEach(missions) { mission in
             Card(padding: 12) {
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: mission.noDrones ? "person.2.fill" : "airplane")
                         .foregroundColor(.white)
                         .frame(width: 36, height: 36)
-                        .background(Color(hex: mission.area.colorHex).opacity(mission.isActive ? 1 : 0.4))
+                        .background(Color(hex: mission.area.colorHex))
                         .clipShape(Circle())
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text(mission.name).font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
-                            StatusPill(text: mission.isActive ? "Active" : "Ended",
-                                       color: mission.isActive ? Theme.green : Theme.textSecondary)
+                            StatusPill(text: "Active", color: Theme.green)
                         }
                         Text(mission.crewText).font(.caption).foregroundColor(Theme.textSecondary)
                         Text("\(mission.elapsedSeconds.map { IncidentClock.format($0) + " · " } ?? "")launched \(mission.launchedAt.formatted(date: .omitted, time: .standard)) · \(MapGeometry.areaText(squareMeters: MapGeometry.area(of: mission.area.points)))")
@@ -272,7 +273,7 @@ struct MissionsSection: View {
                     }
                     Spacer(minLength: 0)
                 }
-                if mission.isActive, account.can(.endMission) {
+                if account.can(.endMission) {
                     Button { ending = mission } label: {
                         ActionLabel(title: "End mission", icon: "stop.circle", style: .secondary)
                     }
