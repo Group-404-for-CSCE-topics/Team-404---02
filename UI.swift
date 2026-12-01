@@ -27,6 +27,7 @@ struct MercyDronesApp: App {
     @StateObject private var store = PrototypeStore()
     @StateObject private var log: IncidentLog
     @StateObject private var annotations: MapAnnotationStore
+    @StateObject private var location = LocationService()
     @AppStorage("appearance") private var appearance: Appearance = .system
 
     init() {
@@ -43,8 +44,10 @@ struct MercyDronesApp: App {
                 .environmentObject(store)
                 .environmentObject(log)
                 .environmentObject(annotations)
+                .environmentObject(location)
                 .preferredColorScheme(appearance.colorScheme)
                 .tint(Theme.blue)
+                .task { location.start() }
         }
     }
 }
@@ -789,7 +792,7 @@ struct LiveMapView: View {
     }
 
     var body: some View {
-        ScreenScaffold(title: "Zone A · live", subtitle: subtitle) {
+        ScreenScaffold(title: "Live map", subtitle: subtitle) {
             Picker("View", selection: $mode) {
                 ForEach(MapMode.allCases) { Text($0.rawValue).tag($0) }
             }
@@ -827,12 +830,7 @@ struct OverviewContent: View {
 
     /// Total ground inside the boundaries drawn on the map.
     private var areaText: String {
-        let squareMeters = annotations.boundaries.reduce(0) { $0 + IncidentSite.area(of: $1.points) }
-        guard squareMeters > 0 else { return "—" }
-        let squareMiles = squareMeters / 2_589_988
-        return squareMiles >= 0.1
-            ? String(format: "%.1f mi²", squareMiles)
-            : String(format: "%.1f ac", squareMeters / 4_046.86)
+        MapGeometry.areaText(squareMeters: annotations.boundaries.reduce(0) { $0 + MapGeometry.area(of: $1.points) })
     }
 
     var body: some View {
@@ -954,7 +952,7 @@ struct VictimContent: View {
     @EnvironmentObject private var store: PrototypeStore
     @State private var marked: Set<Int> = []
 
-    private let detections = Detection.zoneA
+    private let detections = Detection.samples
 
     var body: some View {
         GeometryReader { geo in
@@ -978,7 +976,7 @@ struct VictimContent: View {
                 .foregroundColor(.white)
                 .padding(8)
 
-                Text("IR · 34.05°N 118.24°W")
+                Text("IR · sample feed")
                     .font(.caption2.monospaced())
                     .foregroundColor(.white.opacity(0.8))
                     .position(x: w - 82, y: h - 14)
@@ -999,7 +997,7 @@ struct VictimContent: View {
                         .clipShape(Circle())
                     VStack(alignment: .leading, spacing: 3) {
                         Text(d.title).font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
-                        Text(d.coords).font(.caption.monospaced()).foregroundColor(Theme.textSecondary)
+                        Text("Sample · no camera feed yet").font(.caption).foregroundColor(Theme.textSecondary)
                     }
                     Spacer()
                     ConfidenceBadge(value: d.confidence)
@@ -1433,6 +1431,7 @@ struct MercyDrones_Previews: PreviewProvider {
         .environmentObject(PrototypeStore())
         .environmentObject(IncidentLog(fileURL: nil))
         .environmentObject(MapAnnotationStore(fileURL: nil))
+        .environmentObject(LocationService())
         .tint(Theme.blue)
     }
 }

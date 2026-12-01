@@ -31,7 +31,7 @@ import CoreLocation
 import GoogleMaps
 #endif
 
-// MARK: - Zone A data
+// MARK: - Geometry
 
 /// Plain latitude/longitude pair. Kept free of MapKit and CoreLocation types so
 /// the incident data can be shared with the Android build.
@@ -40,61 +40,100 @@ struct GeoPoint: Equatable, Codable {
     let longitude: Double
 }
 
-/// Where the map opens. Only the camera starts here; nothing is drawn.
-enum IncidentSite {
-    static let center = GeoPoint(latitude: 34.0502, longitude: -118.2403)
+/// Distances, areas and the flat projection used by the offline map. There is
+/// no fixed incident site: everything is measured around the point that
+/// matters (the responder, the incident, or the shape itself).
+enum MapGeometry {
     /// Roughly how much ground the default view covers, edge to edge.
     static let spanMeters = 900.0
     /// Google zoom level that shows about `spanMeters` across a phone-width map.
     static let zoom: Float = 15.8
 
     private static let metersPerDegree = 111_320.0
+    private static let earthRadiusM = 6_371_008.8
 
-    /// Ground area inside a boundary, in square meters. Uses the same flat
-    /// projection as the offline map, which is accurate at incident scale.
+    /// Ground area inside a boundary, in square meters. Flat projection around
+    /// the shape's own center, which is accurate at incident scale anywhere.
     static func area(of points: [GeoPoint]) -> Double {
         guard points.count >= 3 else { return 0 }
+        let origin = centroid(of: points)
         // A spanMeters-wide canvas makes one point equal one meter.
-        let flat = points.map { project($0, into: CGSize(width: spanMeters, height: spanMeters)) }
+        let canvas = CGSize(width: spanMeters, height: spanMeters)
+        let flat = points.map { project($0, around: origin, into: canvas) }
         let doubled = zip(flat, flat.dropFirst() + flat.prefix(1))
             .reduce(0.0) { $0 + Double($1.0.x * $1.1.y - $1.1.x * $1.0.y) }
         return abs(doubled) / 2
     }
 
-    /// Flat projection around Zone A, used by the offline map.
-    static func project(_ point: GeoPoint, into size: CGSize) -> CGPoint {
-        let dx = (point.longitude - center.longitude) * metersPerDegree * cos(center.latitude * .pi / 180)
-        let dy = (point.latitude - center.latitude) * metersPerDegree
+    /// Average of the corners: good enough to label or measure a shape a few km across.
+    static func centroid(of points: [GeoPoint]) -> GeoPoint {
+        guard !points.isEmpty else { return GeoPoint(latitude: 0, longitude: 0) }
+        let n = Double(points.count)
+        return GeoPoint(latitude: points.reduce(0) { $0 + $1.latitude } / n,
+                        longitude: points.reduce(0) { $0 + $1.longitude } / n)
+    }
+
+    /// Great-circle distance in meters.
+    static func distance(_ a: GeoPoint, _ b: GeoPoint) -> Double {
+        let lat1 = a.latitude * .pi / 180, lat2 = b.latitude * .pi / 180
+        let dLat = lat2 - lat1, dLon = (b.longitude - a.longitude) * .pi / 180
+        let h = sin(dLat / 2) * sin(dLat / 2) + cos(lat1) * cos(lat2) * sin(dLon / 2) * sin(dLon / 2)
+        return 2 * earthRadiusM * asin(min(1, sqrt(h)))
+    }
+
+    /// A circle as a polygon, for "500 m around me" search areas.
+    static func circle(around center: GeoPoint, radiusM: Double, sides: Int = 24) -> [GeoPoint] {
+        (0..<sides).map { i in
+            let angle = Double(i) / Double(sides) * 2 * .pi
+            let dLat = radiusM * cos(angle) / metersPerDegree
+            let dLon = radiusM * sin(angle) / (metersPerDegree * cos(center.latitude * .pi / 180))
+            return GeoPoint(latitude: center.latitude + dLat, longitude: center.longitude + dLon)
+        }
+    }
+
+    /// Flat projection around `origin`, used by the offline map.
+    static func project(_ point: GeoPoint, around origin: GeoPoint, into size: CGSize) -> CGPoint {
+        let dx = (point.longitude - origin.longitude) * metersPerDegree * cos(origin.latitude * .pi / 180)
+        let dy = (point.latitude - origin.latitude) * metersPerDegree
         let scale = min(size.width, size.height) / spanMeters
         return CGPoint(x: size.width / 2 + dx * scale, y: size.height / 2 - dy * scale)
     }
 
     /// Inverse of `project`, for taps on the offline map.
-    static func unproject(_ point: CGPoint, from size: CGSize) -> GeoPoint {
+    static func unproject(_ point: CGPoint, around origin: GeoPoint, from size: CGSize) -> GeoPoint {
         let scale = min(size.width, size.height) / spanMeters
         let dx = (point.x - size.width / 2) / scale
         let dy = (size.height / 2 - point.y) / scale
-        return GeoPoint(latitude: center.latitude + dy / metersPerDegree,
-                        longitude: center.longitude + dx / (metersPerDegree * cos(center.latitude * .pi / 180)))
+        return GeoPoint(latitude: origin.latitude + dy / metersPerDegree,
+                        longitude: origin.longitude + dx / (metersPerDegree * cos(origin.latitude * .pi / 180)))
+    }
+
+    /// "1.2 mi²" for large areas, "3.4 ac" for small ones.
+    static func areaText(squareMeters: Double) -> String {
+        guard squareMeters > 0 else { return "—" }
+        let squareMiles = squareMeters / 2_589_988
+        return squareMiles >= 0.1
+            ? String(format: "%.1f mi²", squareMiles)
+            : String(format: "%.1f ac", squareMeters / 4_046.86)
+    }
+
+    /// "350 m" or "2.4 km".
+    static func distanceText(meters: Double) -> String {
+        meters < 1000 ? "\(Int(meters.rounded())) m" : String(format: "%.1f km", meters / 1000)
     }
 }
 
+/// A person the drone camera flagged. The Victims view shows sample ones until
+/// a drone with a camera is connected; they aren't put on the map.
 struct Detection: Identifiable {
     let id: Int
     let title: String
-    let coordinate: GeoPoint
     let confidence: Double
 
-    var coords: String { String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude) }
-
-    /// Mock detections for the Victims camera view. They aren't put on the map.
-    static let zoneA = [
-        Detection(id: 1, title: "Victim 01 · behind rubble",
-                  coordinate: GeoPoint(latitude: 34.0501, longitude: -118.2402), confidence: 0.94),
-        Detection(id: 2, title: "Victim 02 · street level",
-                  coordinate: GeoPoint(latitude: 34.0498, longitude: -118.2410), confidence: 0.71),
-        Detection(id: 3, title: "Possible · near vehicle",
-                  coordinate: GeoPoint(latitude: 34.0507, longitude: -118.2395), confidence: 0.51)
+    static let samples = [
+        Detection(id: 1, title: "Victim 01 · behind rubble", confidence: 0.94),
+        Detection(id: 2, title: "Victim 02 · street level", confidence: 0.71),
+        Detection(id: 3, title: "Possible · near vehicle", confidence: 0.51)
     ]
 }
 
@@ -170,7 +209,13 @@ enum MapLayer: String, CaseIterable, Identifiable {
 /// A request to move the map. Every request made with `to(_:)` is unique, so
 /// tapping "Recenter" again still works after the responder has panned away.
 struct MapFocus: Equatable {
-    enum Target { case zoneA, userLocation }
+    enum Target: Equatable {
+        /// The map's origin: the active incident, else the responder.
+        case home
+        case userLocation
+        /// Zoom so all of these points are on screen (a mission's search area).
+        case fit([GeoPoint])
+    }
 
     let target: Target
     private let id = UUID()
@@ -178,7 +223,7 @@ struct MapFocus: Equatable {
     private init(_ target: Target) { self.target = target }
 
     /// Where the map starts.
-    static let initial = MapFocus(.zoneA)
+    static let initial = MapFocus(.home)
     static func to(_ target: Target) -> MapFocus { MapFocus(target) }
 }
 
@@ -211,7 +256,10 @@ enum GoogleMapsConfig {
 
 // MARK: - Map
 
-/// The map itself, shared by the in-page card and the full-screen view.
+/// The map itself, shared by the in-page card, the full-screen view and
+/// mission setup. It opens at the active incident, else where the responder
+/// is. With location access off it is grayed out instead: there is no
+/// made-up default place.
 struct IncidentMap: View {
     let markers: [IncidentMarker]
     var boundaries: [IncidentBoundary] = []
@@ -225,23 +273,38 @@ struct IncidentMap: View {
     /// instead of selecting. Used while dropping a pin or drawing a boundary.
     var onMapTap: ((GeoPoint) -> Void)? = nil
 
+    @EnvironmentObject private var location: LocationService
+
+    /// Where the camera starts and "Recenter" goes.
+    private var origin: GeoPoint? { location.current }
+
     var body: some View {
+        if location.access != .allowed {
+            MapUnavailableView(access: location.access, compact: !interactive)
+        } else if let origin {
+            map(origin: origin)
+        } else {
+            MapUnavailableView(access: .allowed, compact: !interactive)
+        }
+    }
+
+    @ViewBuilder private func map(origin: GeoPoint) -> some View {
         #if canImport(GoogleMaps)
         if GoogleMapsConfig.isAvailable {
             GoogleIncidentMap(markers: markers, boundaries: boundaries, draftBoundary: draftBoundary,
-                              layer: layer, focus: $focus, selection: $selection,
+                              origin: origin, layer: layer, focus: $focus, selection: $selection,
                               interactive: interactive, onMapTap: onMapTap)
         } else {
-            offlineMap
+            offlineMap(origin: origin)
         }
         #else
-        offlineMap
+        offlineMap(origin: origin)
         #endif
     }
 
-    private var offlineMap: some View {
+    private func offlineMap(origin: GeoPoint) -> some View {
         OfflineIncidentMap(markers: markers, boundaries: boundaries, draftBoundary: draftBoundary,
-                           selection: $selection, interactive: interactive, onMapTap: onMapTap)
+                           origin: origin, selection: $selection, interactive: interactive, onMapTap: onMapTap)
     }
 }
 
@@ -269,6 +332,7 @@ private struct GoogleIncidentMap: UIViewRepresentable {
     let markers: [IncidentMarker]
     let boundaries: [IncidentBoundary]
     let draftBoundary: [GeoPoint]
+    let origin: GeoPoint
     let layer: MapLayer
     @Binding var focus: MapFocus
     @Binding var selection: String?
@@ -279,7 +343,7 @@ private struct GoogleIncidentMap: UIViewRepresentable {
 
     func makeUIView(context: Context) -> GMSMapView {
         let options = GMSMapViewOptions()
-        options.camera = GMSCameraPosition(target: IncidentSite.center.clCoordinate, zoom: IncidentSite.zoom)
+        options.camera = GMSCameraPosition(target: origin.clCoordinate, zoom: MapGeometry.zoom)
         let map = GMSMapView(options: options)
         map.delegate = context.coordinator
         map.isMyLocationEnabled = interactive
@@ -287,6 +351,9 @@ private struct GoogleIncidentMap: UIViewRepresentable {
         map.settings.consumesGesturesInView = interactive
         map.settings.compassButton = interactive
         context.coordinator.appliedFocus = focus
+        context.coordinator.appliedOrigin = origin
+        // A non-interactive card opened straight onto a mission area still frames it.
+        if case .fit = focus.target { map.moveCamera(update(for: focus.target, on: map)) }
         return map
     }
 
@@ -301,20 +368,35 @@ private struct GoogleIncidentMap: UIViewRepresentable {
 
         if focus != coordinator.appliedFocus {
             coordinator.appliedFocus = focus
-            map.animate(to: camera(for: focus.target, on: map))
+            map.animate(with: update(for: focus.target, on: map))
+        } else if origin != coordinator.appliedOrigin, focus.target == .home, !interactive {
+            // The in-page card follows its origin (e.g. once an incident is declared);
+            // the full-screen map never jumps while a responder is using it.
+            map.animate(with: update(for: .home, on: map))
         }
+        coordinator.appliedOrigin = origin
     }
 
-    private func camera(for target: MapFocus.Target, on map: GMSMapView) -> GMSCameraPosition {
-        if target == .userLocation, let here = map.myLocation?.coordinate {
-            return GMSCameraPosition(target: here, zoom: max(map.camera.zoom, IncidentSite.zoom))
+    private func update(for target: MapFocus.Target, on map: GMSMapView) -> GMSCameraUpdate {
+        switch target {
+        case .userLocation:
+            if let here = map.myLocation?.coordinate {
+                return .setCamera(GMSCameraPosition(target: here, zoom: max(map.camera.zoom, MapGeometry.zoom)))
+            }
+            return .setCamera(GMSCameraPosition(target: origin.clCoordinate, zoom: MapGeometry.zoom))
+        case .fit(let points) where points.count >= 2:
+            var bounds = GMSCoordinateBounds()
+            for point in points { bounds = bounds.includingCoordinate(point.clCoordinate) }
+            return .fit(bounds, withPadding: 48)
+        default:
+            return .setCamera(GMSCameraPosition(target: origin.clCoordinate, zoom: MapGeometry.zoom))
         }
-        return GMSCameraPosition(target: IncidentSite.center.clCoordinate, zoom: IncidentSite.zoom)
     }
 
     final class Coordinator: NSObject, GMSMapViewDelegate {
         var selection: Binding<String?>
         var appliedFocus: MapFocus?
+        var appliedOrigin: GeoPoint?
         var onMapTap: ((GeoPoint) -> Void)?
         private var pins: [String: GMSMarker] = [:]
         private var pinState: [String: String] = [:]
@@ -521,9 +603,14 @@ private struct OfflineIncidentMap: View {
     let markers: [IncidentMarker]
     let boundaries: [IncidentBoundary]
     let draftBoundary: [GeoPoint]
+    let origin: GeoPoint
     @Binding var selection: String?
     let interactive: Bool
     let onMapTap: ((GeoPoint) -> Void)?
+
+    private func project(_ point: GeoPoint, _ size: CGSize) -> CGPoint {
+        MapGeometry.project(point, around: origin, into: size)
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -533,7 +620,7 @@ private struct OfflineIncidentMap: View {
                 Theme.surfaceAlt
                     .onTapGesture(coordinateSpace: .local) { location in
                         if let onMapTap {
-                            if interactive { onMapTap(IncidentSite.unproject(location, from: geo.size)) }
+                            if interactive { onMapTap(MapGeometry.unproject(location, around: origin, from: geo.size)) }
                         } else {
                             selection = nil
                         }
@@ -542,7 +629,7 @@ private struct OfflineIncidentMap: View {
                     .allowsHitTesting(false)
 
                 ForEach(boundaries) { boundary in
-                    let shape = PolygonShape(points: boundary.points.map { IncidentSite.project($0, into: geo.size) })
+                    let shape = PolygonShape(points: boundary.points.map { project($0, geo.size) })
                     let isSelected = boundary.selectionID == selection
                     shape.fill(boundary.color.opacity(0.25))
                         .overlay(shape.stroke(boundary.color, lineWidth: isSelected ? 4 : 2))
@@ -554,7 +641,7 @@ private struct OfflineIncidentMap: View {
                 }
 
                 if !draftBoundary.isEmpty {
-                    let corners = draftBoundary.map { IncidentSite.project($0, into: geo.size) }
+                    let corners = draftBoundary.map { project($0, geo.size) }
                     PolygonShape(points: corners, closed: corners.count >= 3)
                         .stroke(Theme.blue, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
                         .allowsHitTesting(false)
@@ -575,7 +662,7 @@ private struct OfflineIncidentMap: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("\(marker.title), \(marker.detail)")
                         .accessibilityAddTraits(.isButton)
-                        .position(IncidentSite.project(marker.coordinate, into: geo.size))
+                        .position(project(marker.coordinate, geo.size))
                 }
             }
         }
@@ -666,6 +753,7 @@ private struct PinPointer: Shape {
 struct IncidentMapCard: View {
     @EnvironmentObject private var store: PrototypeStore
     @EnvironmentObject private var annotations: MapAnnotationStore
+    @EnvironmentObject private var location: LocationService
     @AppStorage("mapLayer") private var layer: MapLayer = .standard
     @State private var expanded = false
 
@@ -693,12 +781,13 @@ struct IncidentMapCard: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Zone A map")
+        .accessibilityLabel("Incident map")
         .accessibilityHint("Opens the map full screen")
         .fullScreenCover(isPresented: $expanded) {
             FullScreenMapView()
                 .environmentObject(store)
                 .environmentObject(annotations)
+                .environmentObject(location)
                 .tint(Theme.blue)
         }
     }
@@ -725,7 +814,7 @@ struct FullScreenMapView: View {
     @AppStorage("mapLayer") private var layer: MapLayer = .standard
     @State private var focus = MapFocus.initial
     @State private var selection: String?
-    @State private var locationManager = CLLocationManager()
+    @EnvironmentObject private var location: LocationService
     @State private var editMode = MapEditMode.browse
     @State private var draftCorners: [GeoPoint] = []
     @State private var newPin: PinDraft?
@@ -761,11 +850,7 @@ struct FullScreenMapView: View {
                 }
         }
         .background(Theme.surface.ignoresSafeArea())
-        .onAppear {
-            if locationManager.authorizationStatus == .notDetermined {
-                locationManager.requestWhenInUseAuthorization()
-            }
-        }
+        .onAppear { location.start() }
         .task { await annotations.refresh() }
         .sheet(item: $newPin) { draft in
             NewPinSheet(coordinate: draft.coordinate) { category, note in
@@ -839,8 +924,8 @@ struct FullScreenMapView: View {
                     MapControlButton(icon: "location.fill", label: "Show my location") {
                         focus = .to(.userLocation)
                     }
-                    MapControlButton(icon: "scope", label: "Recenter on Zone A") {
-                        focus = .to(.zoneA)
+                    MapControlButton(icon: "scope", label: "Recenter") {
+                        focus = .to(.home)
                     }
                 }
             }
@@ -874,7 +959,7 @@ struct FullScreenMapView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Zone A · live").font(.headline).foregroundColor(Theme.textPrimary)
+                    Text("Incident map").font(.headline).foregroundColor(Theme.textPrimary)
                     Text("tap a marker for details · + to pin or draw a boundary")
                         .font(.caption)
                         .foregroundColor(Theme.textSecondary)
