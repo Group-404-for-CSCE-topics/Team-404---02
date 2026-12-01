@@ -274,9 +274,10 @@ struct IncidentMap: View {
     var onMapTap: ((GeoPoint) -> Void)? = nil
 
     @EnvironmentObject private var location: LocationService
+    @EnvironmentObject private var incidents: IncidentStore
 
-    /// Where the camera starts and "Recenter" goes.
-    private var origin: GeoPoint? { location.current }
+    /// Where the camera starts and "Recenter" goes: the active incident, else the responder.
+    private var origin: GeoPoint? { incidents.active?.origin ?? location.current }
 
     var body: some View {
         if location.access != .allowed {
@@ -754,15 +755,26 @@ struct IncidentMapCard: View {
     @EnvironmentObject private var store: PrototypeStore
     @EnvironmentObject private var annotations: MapAnnotationStore
     @EnvironmentObject private var location: LocationService
+    @EnvironmentObject private var incidents: IncidentStore
+    @EnvironmentObject private var account: CloudAccount
     @AppStorage("mapLayer") private var layer: MapLayer = .standard
     @State private var expanded = false
 
+    @Environment(\.openURL) private var openURL
+
     var body: some View {
-        Button { expanded = true } label: {
+        Button {
+            // With location off the card is grayed out; tapping it goes straight to Settings.
+            if location.access == .denied, let url = LocationService.settingsURL {
+                openURL(url)
+            } else {
+                expanded = true
+            }
+        } label: {
             IncidentMap(markers: store.incidentMarkers + annotations.markers,
                         boundaries: annotations.boundaries,
                         layer: layer,
-                        focus: .constant(.initial),
+                        focus: .constant(incidents.cardFocus),
                         selection: .constant(nil),
                         interactive: false)
                 .allowsHitTesting(false)
@@ -770,24 +782,28 @@ struct IncidentMapCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.border, lineWidth: 1))
                 .overlay(alignment: .topTrailing) {
-                    Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(Theme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(10)
+                    if location.access != .denied {
+                        Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(Theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(10)
+                    }
                 }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Incident map")
-        .accessibilityHint("Opens the map full screen")
+        .accessibilityHint(location.access == .denied ? "Opens Settings to turn on location" : "Opens the map full screen")
         .fullScreenCover(isPresented: $expanded) {
             FullScreenMapView()
                 .environmentObject(store)
                 .environmentObject(annotations)
                 .environmentObject(location)
+                .environmentObject(incidents)
+                .environmentObject(account)
                 .tint(Theme.blue)
         }
     }
@@ -798,10 +814,13 @@ private enum MapEditMode {
     case browse, droppingPin, drawingBoundary
 }
 
-/// Map coordinate waiting for a category in `NewPinSheet`.
+/// Map coordinate waiting for a category in `NewPinSheet`. The time is taken
+/// at the tap, not when the category is chosen, so the report shows when the
+/// responder actually marked it.
 private struct PinDraft: Identifiable {
     let id = UUID()
     let coordinate: GeoPoint
+    let stamp: IncidentStamp
 }
 
 /// Full-screen, fully interactive map so responders can see the wider area,
@@ -815,6 +834,7 @@ struct FullScreenMapView: View {
     @State private var focus = MapFocus.initial
     @State private var selection: String?
     @EnvironmentObject private var location: LocationService
+    @EnvironmentObject private var incidents: IncidentStore
     @State private var editMode = MapEditMode.browse
     @State private var draftCorners: [GeoPoint] = []
     @State private var newPin: PinDraft?
@@ -853,8 +873,8 @@ struct FullScreenMapView: View {
         .onAppear { location.start() }
         .task { await annotations.refresh() }
         .sheet(item: $newPin) { draft in
-            NewPinSheet(coordinate: draft.coordinate) { category, note in
-                let pin = annotations.addPin(category, note: note, at: draft.coordinate)
+            NewPinSheet(coordinate: draft.coordinate, placedText: Self.placedText(draft.stamp)) { category, note in
+                let pin = annotations.addPin(category, note: note, at: draft.coordinate, stamp: draft.stamp)
                 editMode = .browse
                 selection = pin.selectionID
             }
@@ -862,7 +882,8 @@ struct FullScreenMapView: View {
         .sheet(isPresented: $choosingCover) {
             BoundaryCoverSheet(defaultName: "Boundary \(annotations.boundaries.count + 1)",
                                cornerCount: draftCorners.count) { name, colorHex in
-                let boundary = annotations.addBoundary(name: name, corners: draftCorners, colorHex: colorHex)
+                let boundary = annotations.addBoundary(name: name, corners: draftCorners, colorHex: colorHex,
+                                                       stamp: incidents.stamp())
                 draftCorners = []
                 editMode = .browse
                 selection = boundary.selectionID
@@ -873,7 +894,7 @@ struct FullScreenMapView: View {
     private func handleMapTap(_ point: GeoPoint) {
         switch editMode {
         case .browse:          selection = nil
-        case .droppingPin:     newPin = PinDraft(coordinate: point)
+        case .droppingPin:     newPin = PinDraft(coordinate: point, stamp: incidents.stamp())
         case .drawingBoundary: draftCorners.append(point)
         }
     }
@@ -882,9 +903,15 @@ struct FullScreenMapView: View {
     private var deleteSelectedPin: (() -> Void)? {
         guard let pin = selectedPin else { return nil }
         return {
-            annotations.removePin(pin.id)
+            annotations.removePin(pin.id, stamp: incidents.stamp())
             selection = nil
         }
+    }
+
+    /// "Marked 2:32:07 PM · T+00:18:42"
+    static func placedText(_ stamp: IncidentStamp) -> String {
+        let time = stamp.date.formatted(date: .omitted, time: .standard)
+        return stamp.elapsedSeconds.map { "Marked \(time) · \(IncidentClock.format($0))" } ?? "Marked \(time) · no incident active"
     }
 
     private func begin(_ mode: MapEditMode) {
@@ -904,7 +931,7 @@ struct FullScreenMapView: View {
                 } else if let boundary = selectedBoundary {
                     BoundaryDetailCard(boundary: boundary,
                                        onRecolor: { annotations.recolorBoundary(boundary.id, to: $0) },
-                                       onDelete: { annotations.removeBoundary(boundary.id); selection = nil },
+                                       onDelete: { annotations.removeBoundary(boundary.id, stamp: incidents.stamp()); selection = nil },
                                        onClose: { selection = nil })
                 } else {
                     Spacer()
@@ -924,7 +951,7 @@ struct FullScreenMapView: View {
                     MapControlButton(icon: "location.fill", label: "Show my location") {
                         focus = .to(.userLocation)
                     }
-                    MapControlButton(icon: "scope", label: "Recenter") {
+                    MapControlButton(icon: "scope", label: incidents.active == nil ? "Recenter on me" : "Recenter on incident") {
                         focus = .to(.home)
                     }
                 }
@@ -959,10 +986,15 @@ struct FullScreenMapView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Incident map").font(.headline).foregroundColor(Theme.textPrimary)
-                    Text("tap a marker for details · + to pin or draw a boundary")
-                        .font(.caption)
-                        .foregroundColor(Theme.textSecondary)
+                    Text(incidents.current?.name ?? "Incident map").font(.headline).foregroundColor(Theme.textPrimary)
+                        .lineLimit(1)
+                    if incidents.current != nil {
+                        IncidentClockText(font: .subheadline.weight(.semibold))
+                    } else {
+                        Text("tap a marker for details · + to pin or draw a boundary")
+                            .font(.caption)
+                            .foregroundColor(Theme.textSecondary)
+                    }
                 }
                 Spacer()
                 Button { dismiss() } label: {

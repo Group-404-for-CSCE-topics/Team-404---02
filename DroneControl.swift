@@ -63,6 +63,16 @@ struct CloudSettings: Codable, Equatable {
 
 // MARK: - Wire format (backend/lambda/drone-control/handler.mjs)
 
+/// A commander's Emergency takeover: while set, only that commander can fly the drone.
+struct DroneTakeover: Decodable, Equatable {
+    let holder: String?
+    let byEmail: String
+    let byRole: String
+    let since: Date
+
+    var roleTitle: String { TeamRole(rawValue: byRole)?.title ?? byRole }
+}
+
 struct ControlledDrone: Identifiable, Decodable, Equatable {
     let droneId: String
     let online: Bool
@@ -74,6 +84,7 @@ struct ControlledDrone: Identifiable, Decodable, Equatable {
     let headingDeg: Double?
     let speedMps: Double?
     let lastSeen: Date?
+    let takeover: DroneTakeover?
 
     var id: String { droneId }
     var isAirborne: Bool { status == "in_flight" || status == "hovering" }
@@ -154,6 +165,8 @@ protocol DroneControlLink {
     func drones() async throws -> [ControlledDrone]
     func send(_ command: DroneCommand, to droneId: String) async throws -> SentCommand
     func recentCommands(for droneId: String, limit: Int) async throws -> [CommandRecord]
+    func takeOver(_ droneId: String) async throws
+    func release(_ droneId: String) async throws
 }
 
 enum CloudError: LocalizedError {
@@ -167,7 +180,7 @@ enum CloudError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notConfigured:              return "Add the AWS settings from `cdk deploy` first."
-        case .signedOut:                  return "Sign in to AWS to fly."
+        case .signedOut:                  return "Sign in first."
         case let .server(status, message): return status == 401 ? "Sign-in expired. Sign in again." : message
         case let .cognito(message):       return message
         case .newPasswordRequired:        return "Choose a new password to finish signing in."
@@ -185,8 +198,8 @@ struct CognitoSession: Codable, Equatable {
     var email: String
     var groups: [String]
 
+    /// Groups when the token was issued. The live role comes from GET /me (CloudAccount.profile).
     var isPilot: Bool { groups.contains("pilot") }
-    var roleName: String { isPilot ? "Pilot" : "Responder (watch only)" }
 }
 
 /// Plain HTTPS calls to Cognito: https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/
@@ -352,45 +365,28 @@ final class CognitoAuth {
 
 @MainActor
 struct CloudDroneControl: DroneControlLink {
-    let auth: CognitoAuth
+    let api: CloudAPI
 
     func drones() async throws -> [ControlledDrone] {
         struct Reply: Decodable { let drones: [ControlledDrone] }
-        return try await request("GET", "drones", as: Reply.self).drones
+        return try await api.get("drones", as: Reply.self).drones
     }
 
     func send(_ command: DroneCommand, to droneId: String) async throws -> SentCommand {
-        try await request("POST", "drones/\(droneId)/commands", body: command.body, as: SentCommand.self)
+        try await api.send("POST", "drones/\(droneId.pathEscaped)/commands", json: command.body, as: SentCommand.self)
     }
 
     func recentCommands(for droneId: String, limit: Int = 25) async throws -> [CommandRecord] {
         struct Reply: Decodable { let commands: [CommandRecord] }
-        return try await request("GET", "drones/\(droneId)/commands?limit=\(limit)", as: Reply.self).commands
+        return try await api.get("drones/\(droneId.pathEscaped)/commands?limit=\(limit)", as: Reply.self).commands
     }
 
-    private func request<T: Decodable>(_ method: String, _ path: String, body: [String: Any]? = nil,
-                                       as: T.Type) async throws -> T {
-        guard let base = auth.settings.apiBase, let url = URL(string: path, relativeTo: base) else {
-            throw CloudError.notConfigured
-        }
-        var request = URLRequest(url: url, timeoutInterval: 8)
-        request.httpMethod = method
-        request.setValue("Bearer \(try await auth.idToken())", forHTTPHeaderField: "Authorization")
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {
-            let error = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            throw CloudError.server(status: status,
-                                    message: error?["error"] as? String ?? error?["message"] as? String
-                                        ?? "AWS answered \(status).")
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601 // whole seconds, as the backend sends them
-        return try decoder.decode(T.self, from: data)
+    func takeOver(_ droneId: String) async throws {
+        _ = try await api.send("POST", "drones/\(droneId.pathEscaped)/takeover", json: [:], as: Ignored.self)
+    }
+
+    func release(_ droneId: String) async throws {
+        _ = try await api.send("DELETE", "drones/\(droneId.pathEscaped)/takeover", body: nil, as: Ignored.self)
     }
 }
 

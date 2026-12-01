@@ -22,8 +22,6 @@ import SwiftUI
 
 @MainActor
 final class DroneControllerModel: ObservableObject {
-    @Published var settings: CloudSettings
-    @Published private(set) var session: CognitoSession?
     @Published private(set) var drones: [ControlledDrone] = []
     @Published var selectedId: String?
     @Published private(set) var commands: [CommandRecord] = []
@@ -37,65 +35,52 @@ final class DroneControllerModel: ObservableObject {
     @Published var speedMps: Double = 4
     @Published var takeoffAltM: Double = 10
 
-    let auth: CognitoAuth
+    let account: CloudAccount
     private var link: DroneControlLink
     private var stickLoop: Task<Void, Never>?
 
     static let stickInterval: Duration = .milliseconds(250)
     static let moveDurationMs = 1000
 
-    init() {
-        let settings = CloudSettings.load()
-        let auth = CognitoAuth(settings: settings)
-        self.settings = settings
-        self.auth = auth
-        self.session = auth.session
-        self.link = CloudDroneControl(auth: auth)
+    init(account: CloudAccount) {
+        self.account = account
+        self.link = CloudDroneControl(api: account.api)
     }
 
     var selected: ControlledDrone? { drones.first { $0.id == selectedId } }
-    var isConfigured: Bool { settings.isComplete }
-    var canFly: Bool { session?.isPilot == true && selected?.online == true }
+    var isSignedIn: Bool { account.isSignedIn && account.isConfigured }
     var sticksActive: Bool { left != .zero || right != .zero }
 
-    // MARK: Sign-in
-
-    func applySettings(_ new: CloudSettings) {
-        if new != settings { signOut() }
-        settings = new
-        new.save()
-        auth.settings = new
+    /// This responder holds the selected drone through an Emergency takeover.
+    var hasTakenOver: Bool {
+        guard let takeover = selected?.takeover, let me = account.profile else { return false }
+        return takeover.holder == me.username || takeover.byEmail == me.email
     }
 
-    func signIn(email: String, password: String) async throws {
-        session = try await auth.signIn(email: email, password: password)
-        await refresh()
+    /// A commander other than this responder has the selected drone.
+    var takenOverByOther: DroneTakeover? {
+        guard let takeover = selected?.takeover, !hasTakenOver else { return nil }
+        return takeover
     }
 
-    func setNewPassword(_ password: String) async throws {
-        session = try await auth.setNewPassword(password)
-        await refresh()
+    /// Same rule as the backend: pilots fly unless a commander has taken over;
+    /// commanders fly only the drone they took over.
+    var canFly: Bool {
+        guard selected?.online == true else { return false }
+        if hasTakenOver { return account.can(.takeover) }
+        return account.profile?.isPilot == true && takenOverByOther == nil
     }
 
-    /// Returns where Cognito emailed the confirmation code.
-    func signUp(email: String, password: String, teamCode: String) async throws -> String {
-        try await auth.signUp(email: email, password: password, teamCode: teamCode)
-    }
-
-    /// Confirms the emailed code, then signs straight in.
-    func confirmSignUp(email: String, code: String, teamCode: String, password: String) async throws {
-        try await auth.confirmSignUp(email: email, code: code, teamCode: teamCode)
-        try await signIn(email: email, password: password)
-    }
-
-    func resendCode(email: String) async throws {
-        try await auth.resendCode(email: email)
+    var flightBlockedReason: String? {
+        guard !canFly else { return nil }
+        if let other = takenOverByOther { return "taken over by \(other.byEmail)" }
+        if account.profile?.isPilot != true { return account.can(.takeover) ? "commanders: use takeover" : "pilots only" }
+        return selected?.online == true ? nil : "drone offline"
     }
 
     func signOut() {
         releaseSticks()
-        auth.signOut()
-        session = nil
+        account.signOut()
         drones = []
         commands = []
     }
@@ -105,13 +90,14 @@ final class DroneControllerModel: ObservableObject {
     /// Keeps the drone list and command log fresh while the screen is open.
     func follow() async {
         while !Task.isCancelled {
-            if session != nil { await refresh() }
+            if isSignedIn { await refresh() }
             try? await Task.sleep(for: .seconds(2))
         }
     }
 
     func refresh() async {
-        guard session != nil, isConfigured else { return }
+        guard isSignedIn else { return }
+        if account.profile == nil { await account.refreshProfile() }
         loading = drones.isEmpty
         defer { loading = false }
         do {
@@ -123,6 +109,8 @@ final class DroneControllerModel: ObservableObject {
                 commands = try await link.recentCommands(for: id, limit: 25)
             }
             if error == CloudError.signedOut.errorDescription { error = nil }
+            // A commander took over while this pilot's sticks were held: let go at once.
+            if takenOverByOther != nil, stickLoop != nil { releaseSticks(sendStop: false) }
         } catch {
             report(error)
         }
@@ -134,6 +122,37 @@ final class DroneControllerModel: ObservableObject {
         selectedId = id
         commands = []
         Task { await refresh() }
+    }
+
+    // MARK: Emergency takeover (commanders)
+
+    func takeOver() {
+        guard let id = selectedId else { return }
+        releaseSticks(sendStop: false)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        Task {
+            do {
+                try await link.takeOver(id)
+                error = nil
+            } catch {
+                report(error)
+            }
+            await refresh()
+        }
+    }
+
+    func releaseControl() {
+        guard let id = selectedId else { return }
+        releaseSticks()
+        Task {
+            do {
+                try await link.release(id)
+                error = nil
+            } catch {
+                report(error)
+            }
+            await refresh()
+        }
     }
 
     // MARK: Commands
@@ -201,32 +220,32 @@ final class DroneControllerModel: ObservableObject {
     }
 
     private func report(_ error: Error) {
-        switch error as? CloudError {
-        case .signedOut?:
-            session = nil
-        case .server(401, _)?:
-            auth.signOut()
-            session = nil
-        default:
-            break
-        }
-        self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        account.handle(error)
+        if case .server(409, _)? = error as? CloudError { releaseSticks(sendStop: false) }
+        self.error = CloudAccount.message(error)
     }
 }
 
 // MARK: - Screen
 
 struct DroneControllerView: View {
-    @StateObject private var model = DroneControllerModel()
+    @StateObject private var model: DroneControllerModel
+    @ObservedObject private var account: CloudAccount
     /// Which tab the AWS sheet opens on; nil = closed.
     @State private var signInSheet: SignInStart?
     @State private var confirmingTakeoff = false
+    @State private var confirmingTakeover = false
+
+    init(account: CloudAccount) {
+        self.account = account
+        _model = StateObject(wrappedValue: DroneControllerModel(account: account))
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !model.isConfigured || model.session == nil {
-                    ConnectCard(configured: model.isConfigured,
+                if !account.isConfigured || !account.isSignedIn {
+                    ConnectCard(configured: account.isConfigured,
                                 signIn: { signInSheet = .signIn },
                                 createAccount: { signInSheet = .create })
                 } else {
@@ -235,6 +254,7 @@ struct DroneControllerView: View {
                     dronePicker
                     if let drone = model.selected {
                         TelemetryCard(drone: drone)
+                        takeoverCard(for: drone)
                         actions(for: drone)
                         CommandLogCard(commands: model.commands, lastSent: model.lastSent)
                     }
@@ -248,7 +268,7 @@ struct DroneControllerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom) {
-            if model.session != nil, model.selected != nil { stickPanel }
+            if account.isSignedIn, model.selected != nil { stickPanel }
         }
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -257,7 +277,14 @@ struct DroneControllerView: View {
             }
         }
         .sheet(item: $signInSheet) { start in
-            CloudSignInSheet(model: model, startCreating: start == .create)
+            CloudSignInSheet(startCreating: start == .create)
+                .environmentObject(account)
+        }
+        .confirmationDialog("Take over \(model.selectedId ?? "this drone")?", isPresented: $confirmingTakeover,
+                            titleVisibility: .visible) {
+            Button("Emergency takeover", role: .destructive) { model.takeOver() }
+        } message: {
+            Text("The drone stops and hovers now. Only you can fly it until you release it; the pilot's commands are refused. This is logged as urgent.")
         }
         .confirmationDialog("Take off to \(Int(model.takeoffAltM)) m?", isPresented: $confirmingTakeoff,
                             titleVisibility: .visible) {
@@ -271,14 +298,16 @@ struct DroneControllerView: View {
 
     private var accountRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: model.session?.isPilot == true ? "person.badge.key.fill" : "eye")
-                .foregroundColor(model.session?.isPilot == true ? Theme.green : Theme.warning)
+            let role = account.role
+            Image(systemName: role?.icon ?? "eye")
+                .foregroundColor(role?.color ?? Theme.warning)
             VStack(alignment: .leading, spacing: 1) {
-                Text(model.session?.email ?? "").font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
-                Text(model.session?.roleName ?? "").font(.caption).foregroundColor(Theme.textSecondary)
+                Text(account.session?.email ?? "").font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
+                Text(role.map { "\($0.title)\(account.profile?.isPilot == true && $0 != .pilot ? " · Pilot" : "")" } ?? "No team role (watch only)")
+                    .font(.caption).foregroundColor(Theme.textSecondary)
             }
             Spacer()
-            Text("AWS \(model.settings.region)")
+            Text("AWS \(account.settings.region)")
                 .font(.caption.monospaced())
                 .foregroundColor(Theme.textSecondary)
         }
@@ -302,8 +331,44 @@ struct DroneControllerView: View {
         }
     }
 
+    /// Who holds the drone, and the commanders' Emergency takeover / release.
+    @ViewBuilder private func takeoverCard(for drone: ControlledDrone) -> some View {
+        if model.hasTakenOver {
+            TakeoverBanner(icon: "exclamationmark.shield.fill", color: Theme.danger,
+                           title: "You have control of \(drone.droneId)",
+                           detail: "Emergency takeover since \(drone.takeover?.since.formatted(date: .omitted, time: .standard) ?? "—"). Pilots' commands are refused.") {
+                Button { model.releaseControl() } label: {
+                    ActionLabel(title: "Release control to pilots", icon: "arrow.uturn.backward", style: .secondary)
+                }
+            }
+        } else if let other = model.takenOverByOther {
+            TakeoverBanner(icon: "lock.fill", color: Theme.warning,
+                           title: "Control taken by \(other.byEmail)",
+                           detail: "\(other.roleTitle) · Emergency takeover since \(other.since.formatted(date: .omitted, time: .standard)). Your commands are refused until it's released.") {
+                if account.can(.takeover) {
+                    Button { model.releaseControl() } label: {
+                        ActionLabel(title: "Release their takeover", icon: "lock.open", style: .secondary)
+                    }
+                }
+            }
+        } else if account.can(.takeover) {
+            Button { confirmingTakeover = true } label: {
+                Label("Emergency takeover", systemImage: "exclamationmark.shield.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .foregroundColor(Theme.danger)
+                    .background(Theme.danger.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.danger, lineWidth: 1.5))
+            }
+            .disabled(!drone.online)
+            .opacity(drone.online ? 1 : 0.45)
+            .accessibilityHint("Stops the drone and gives you sole control")
+        }
+    }
+
     @ViewBuilder private func actions(for drone: ControlledDrone) -> some View {
-        SectionHeader(title: "Flight", trailing: model.canFly ? nil : (model.session?.isPilot == true ? "drone offline" : "pilots only"))
+        SectionHeader(title: "Flight", trailing: model.flightBlockedReason)
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
             if drone.isAirborne {
                 FlightButton(title: "Land", icon: "arrow.down.to.line", color: Theme.blue) { model.tap(.land) }
@@ -439,7 +504,7 @@ private struct ConnectCard: View {
             EmptyStateCard(icon: "gamecontroller",
                            title: configured ? "Sign in to fly" : "Connect to AWS",
                            message: configured
-                               ? "Sign in or create a MercyDrones account. Pilots fly; everyone else can watch. Every command is sent through AWS and logged there."
+                               ? "Sign in or create a MercyDrones account. Pilots fly; commanders can take over in an emergency. Every command is sent through AWS and logged there."
                                : "Enter the DroneApiId and UserPoolClientId that cdk deploy printed, then sign in.")
             Button(action: signIn) {
                 ActionLabel(title: configured ? "Sign in" : "Set up AWS", icon: "cloud")
@@ -451,6 +516,32 @@ private struct ConnectCard: View {
             }
         }
         .padding(.top, 8)
+    }
+}
+
+private struct TakeoverBanner<Actions: View>: View {
+    let icon: String
+    let color: Color
+    let title: String
+    let detail: String
+    @ViewBuilder var actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon).font(.title3).foregroundColor(color)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
+                    Text(detail).font(.caption).foregroundColor(Theme.textSecondary)
+                }
+                Spacer(minLength: 0)
+            }
+            actions
+        }
+        .padding(12)
+        .background(color.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(color.opacity(0.6), lineWidth: 1))
     }
 }
 
@@ -642,7 +733,7 @@ struct CloudSignInSheet: View {
         var id: Self { self }
     }
 
-    @ObservedObject var model: DroneControllerModel
+    @EnvironmentObject private var model: CloudAccount
     var startCreating = false
     @Environment(\.dismiss) private var dismiss
     @State private var settings = CloudSettings.load()
@@ -681,7 +772,7 @@ struct CloudSignInSheet: View {
                 if let session = model.session {
                     Section("Signed in") {
                         LabeledContent("Account", value: session.email)
-                        LabeledContent("Role", value: session.roleName)
+                        LabeledContent("Role", value: model.role?.title ?? "No team role")
                         Button("Sign out", role: .destructive) { model.signOut() }
                     }
                 } else if needsNewPassword {
@@ -739,7 +830,7 @@ struct CloudSignInSheet: View {
     }
 
     private var teamCodeField: some View {
-        TextField("Team code (optional)", text: $teamCode)
+        TextField("Team code (XXXX-XXXX)", text: $teamCode)
             .textInputAutocapitalization(.characters)
             .autocorrectionDisabled()
     }
@@ -752,7 +843,7 @@ struct CloudSignInSheet: View {
             Button("Sign in") { run { try await model.signIn(email: email, password: password) } }
                 .disabled(email.isEmpty || password.isEmpty || !settings.isComplete || working)
         } footer: {
-            Text("Only pilots can fly; everyone else can watch. New here? Choose Create account.")
+            Text("Your role comes from your team: pilots fly, commanders run the incident. New here? Choose Create account.")
         }
     }
 
@@ -776,7 +867,7 @@ struct CloudSignInSheet: View {
             }
             .disabled(!email.contains("@") || !passwordOK || !settings.isComplete || working)
         } footer: {
-            Text("Password: at least 12 characters, with an uppercase letter, a lowercase letter and a number.\n\nTeam code: ask your team lead. With it, your account can fly drones; without it, you can watch but not fly.")
+            Text("Password: at least 12 characters, with an uppercase letter, a lowercase letter and a number.\n\nTeam code: ask a commander. It puts you on the team as a pilot or responder. Without one you can sign in, but you won't see incident data until you join with a code.")
         }
     }
 
