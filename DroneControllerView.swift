@@ -108,7 +108,8 @@ final class DroneControllerModel: ObservableObject {
             if let id = selectedId {
                 commands = try await link.recentCommands(for: id, limit: 25)
             }
-            if error == CloudError.signedOut.errorDescription { error = nil }
+            if error == CloudError.signedOut.errorDescription || error == CloudError.offline.errorDescription { error = nil }
+            account.markOnline()
             // A commander took over while this pilot's sticks were held: let go at once.
             if takenOverByOther != nil, stickLoop != nil { releaseSticks(sendStop: false) }
         } catch {
@@ -307,6 +308,7 @@ struct DroneControllerView: View {
                     .font(.caption).foregroundColor(Theme.textSecondary)
             }
             Spacer()
+            if account.isOffline { OfflineBadge(lastOnline: account.lastOnline) }
             Text("AWS \(account.settings.region)")
                 .font(.caption.monospaced())
                 .foregroundColor(Theme.textSecondary)

@@ -209,6 +209,12 @@ incident is in [docs/backend-plan.md](docs/backend-plan.md#9-cost-rough-verify-i
   within 30 s instead of when their token expires. The permission table is
   `backend/lambda/shared/roles.mjs`. The Incident Commander is assigned only
   with the AWS CLI.
+- **No signal never signs anyone out.** The app signs out only when AWS
+  rejects the sign-in (revoked, or past the 30-day refresh limit). Out of
+  coverage it keeps the sign-in, shows "Offline · last synced …", keeps the
+  incident clock running, saves pins and log entries on the phone, and syncs
+  them when the signal returns. Commander actions that need AWS say so instead
+  of failing.
 - **Emergency takeover.** A commander can take a drone: it hovers at once,
   only that commander can fly it, and other pilots' commands are refused
   until it's released. Takeovers are logged as urgent.

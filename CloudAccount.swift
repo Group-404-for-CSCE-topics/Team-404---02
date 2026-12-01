@@ -133,7 +133,12 @@ struct CloudAPI {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch is URLError {
+            throw CloudError.offline
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             let error = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -159,12 +164,19 @@ extension String {
 final class CloudAccount: ObservableObject {
     @Published private(set) var settings: CloudSettings
     @Published private(set) var session: CognitoSession?
-    /// Live role and permissions. Nil until fetched, and while signed out.
+    /// Role and permissions from the backend. Saved on the phone, so a
+    /// commander still sees their controls after starting the app with no signal.
     @Published private(set) var profile: TeamProfile?
     @Published private(set) var profileError: String?
+    /// The last request couldn't reach AWS. The sign-in is kept; polling retries.
+    @Published private(set) var isOffline = false
+    /// When AWS last answered.
+    @Published private(set) var lastOnline: Date?
 
     let auth: CognitoAuth
     var api: CloudAPI { CloudAPI(auth: auth) }
+
+    private static let profileKey = "teamProfile"
 
     init() {
         let settings = CloudSettings.load()
@@ -172,6 +184,12 @@ final class CloudAccount: ObservableObject {
         self.settings = settings
         self.auth = auth
         self.session = auth.session
+        if let session = auth.session,
+           let data = UserDefaults.standard.data(forKey: Self.profileKey),
+           let saved = try? JSONDecoder().decode(TeamProfile.self, from: data),
+           saved.email == session.email {
+            profile = saved
+        }
     }
 
     var isConfigured: Bool { settings.isComplete }
@@ -219,7 +237,23 @@ final class CloudAccount: ObservableObject {
     func signOut() {
         auth.signOut()
         session = nil
-        profile = nil
+        setProfile(nil)
+        isOffline = false
+    }
+
+    private func setProfile(_ new: TeamProfile?) {
+        profile = new
+        if let new, let data = try? JSONEncoder().encode(new) {
+            UserDefaults.standard.set(data, forKey: Self.profileKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.profileKey)
+        }
+    }
+
+    /// Call after any request AWS answered.
+    func markOnline() {
+        if isOffline { isOffline = false }
+        lastOnline = Date()
     }
 
     // MARK: Role
@@ -227,8 +261,12 @@ final class CloudAccount: ObservableObject {
     func refreshProfile() async {
         guard isSignedIn, isConfigured else { return }
         do {
-            profile = try await api.get("me", as: TeamProfile.self)
+            setProfile(try await api.get("me", as: TeamProfile.self))
             profileError = nil
+            markOnline()
+        } catch CloudError.offline {
+            // Keep the saved role; the next poll tries again.
+            isOffline = true
         } catch CloudError.server(404, _) {
             // Signed in to a backend deployed before roles existed.
             profileError = "Roles need the latest backend: run npx cdk deploy in backend/."
@@ -240,17 +278,23 @@ final class CloudAccount: ObservableObject {
 
     /// Joins the team with a code from a commander (an account made without one).
     func join(code: String) async throws {
-        profile = try await api.send("POST", "me/join", json: ["code": code], as: TeamProfile.self)
+        setProfile(try await api.send("POST", "me/join", json: ["code": code], as: TeamProfile.self))
     }
 
-    /// Signs out on an expired or refused sign-in, so the UI asks again.
+    /// Reacts to a failed request. Only a sign-in AWS has rejected signs out
+    /// (CognitoAuth.idToken turns that into `.signedOut`); no signal never does.
     func handle(_ error: Error) {
         switch error as? CloudError {
         case .signedOut?:
             session = nil
-            profile = nil
+            setProfile(nil)
+            isOffline = false
         case .server(401, _)?:
-            signOut()
+            // Renew the token on the next request. If AWS rejects the renewal
+            // too, that signs out; a blip doesn't.
+            auth.expireIDToken()
+        case .offline?:
+            isOffline = true
         default:
             break
         }

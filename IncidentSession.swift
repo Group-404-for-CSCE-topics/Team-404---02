@@ -258,10 +258,16 @@ final class IncidentStore: ObservableObject {
             }
             lastSync = Date()
             error = nil
+            account.markOnline()
             save()
         } catch {
             account.handle(error)
-            self.error = CloudAccount.message(error)
+            // Offline is shown by the status card's badge, not as an error.
+            if case .offline? = error as? CloudError {
+                self.error = nil
+            } else {
+                self.error = CloudAccount.message(error)
+            }
         }
     }
 

@@ -239,3 +239,107 @@ final class RulesTests: XCTestCase {
         XCTAssertFalse(LocationService.isUsable(fix(accuracy: -1, age: 1), now: now))
     }
 }
+
+// MARK: - Staying signed in with no signal
+
+/// Answers every request with whatever `respond` returns, or fails it like a phone with no signal.
+final class StubURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var respond: (URLRequest) -> Result<(Int, String), URLError> = { _ in .failure(URLError(.notConnectedToInternet)) }
+    nonisolated(unsafe) static var requests = 0
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        Self.requests += 1
+        switch Self.respond(request) {
+        case .failure(let error):
+            client?.urlProtocol(self, didFailWithError: error)
+        case .success(let (status, body)):
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+}
+
+@MainActor
+final class StayingSignedInTests: XCTestCase {
+    private let keychainAccount = "cognito-tests"
+
+    override func setUp() {
+        StubURLProtocol.requests = 0
+        // A sign-in whose ID token has expired, so the next request must renew it.
+        Keychain.save(CognitoSession(idToken: "old", refreshToken: "refresh", expiresAt: .distantPast,
+                                     email: "responder@example.com", groups: ["pilot"]),
+                      account: keychainAccount)
+    }
+
+    override func tearDown() {
+        Keychain.delete(account: keychainAccount)
+    }
+
+    private func auth() -> CognitoAuth {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        return CognitoAuth(settings: CloudSettings(region: "us-east-2", apiId: "api", clientId: "client"),
+                           urlSession: URLSession(configuration: configuration),
+                           keychainAccount: keychainAccount)
+    }
+
+    func testNoSignalKeepsTheSignIn() async {
+        StubURLProtocol.respond = { _ in .failure(URLError(.notConnectedToInternet)) }
+        let auth = auth()
+        do {
+            _ = try await auth.idToken()
+            XCTFail("should have thrown")
+        } catch CloudError.offline {
+            // expected
+        } catch {
+            XCTFail("expected .offline, got \(error)")
+        }
+        XCTAssertNotNil(auth.session, "a lost signal must not sign anyone out")
+        XCTAssertNotNil(Keychain.load(CognitoSession.self, account: keychainAccount))
+        XCTAssertEqual(StubURLProtocol.requests, 1)
+    }
+
+    func testAWSHavingABadMomentKeepsTheSignIn() async {
+        StubURLProtocol.respond = { _ in .success((503, #"{"__type":"InternalErrorException","message":"oops"}"#)) }
+        let auth = auth()
+        do { _ = try await auth.idToken() } catch {}
+        XCTAssertNotNil(auth.session)
+    }
+
+    func testRevokedSignInSignsOut() async {
+        StubURLProtocol.respond = { _ in
+            .success((400, #"{"__type":"NotAuthorizedException","message":"Refresh Token has been revoked"}"#))
+        }
+        let auth = auth()
+        do {
+            _ = try await auth.idToken()
+            XCTFail("should have thrown")
+        } catch CloudError.signedOut {
+            // expected
+        } catch {
+            XCTFail("expected .signedOut, got \(error)")
+        }
+        XCTAssertNil(auth.session)
+        XCTAssertNil(Keychain.load(CognitoSession.self, account: keychainAccount))
+    }
+
+    func testSignalBackRenewsTheToken() async throws {
+        // A JWT whose payload carries the email claim (signature isn't checked on the phone).
+        let payload = Data(#"{"email":"responder@example.com","cognito:groups":["pilot"]}"#.utf8)
+            .base64EncodedString().replacingOccurrences(of: "=", with: "")
+        let token = "h.\(payload).s"
+        StubURLProtocol.respond = { _ in .failure(URLError(.notConnectedToInternet)) }
+        let auth = auth()
+        _ = try? await auth.idToken()
+        StubURLProtocol.respond = { _ in .success((200, #"{"AuthenticationResult":{"IdToken":"\#(token)","ExpiresIn":3600}}"#)) }
+        let renewed = try await auth.idToken()
+        XCTAssertEqual(renewed, token)
+        XCTAssertGreaterThan(try XCTUnwrap(auth.session).expiresAt.timeIntervalSinceNow, 3000)
+    }
+}
+

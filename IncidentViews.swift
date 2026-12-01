@@ -38,7 +38,19 @@ struct IncidentStatusCard: View {
 
     var body: some View {
         Card {
-            if !account.isSignedIn {
+            if account.isSignedIn && account.isOffline {
+                OfflineBadge(lastOnline: account.lastOnline)
+            }
+            // Hidden only from an account known to have no team role.
+            if let incident = incidents.current, !(account.profile != nil && !account.isOnTeam) {
+                // The incident saved on this phone keeps its clock with no signal, and even signed out.
+                incidentBody(incident)
+                if !account.isSignedIn {
+                    Button { signingIn = true } label: {
+                        ActionLabel(title: "Sign in to sync", icon: "cloud", style: .secondary)
+                    }
+                }
+            } else if !account.isSignedIn {
                 header(icon: "person.crop.circle.badge.questionmark", color: Theme.textSecondary,
                        title: "Sign in to follow the incident",
                        detail: "The incident clock, missions and the shared map come from AWS.")
@@ -48,8 +60,6 @@ struct IncidentStatusCard: View {
                        title: "Join the team to see the incident",
                        detail: "Ask a commander for a team code, then enter it on the Team tab.")
                 Button { store.selectedTab = .team } label: { ActionLabel(title: "Enter team code", icon: "key", style: .secondary) }
-            } else if let incident = incidents.current {
-                incidentBody(incident)
             } else {
                 header(icon: "flag", color: Theme.textSecondary,
                        title: "No active incident",
@@ -100,10 +110,17 @@ struct IncidentStatusCard: View {
         }
         IncidentClockText()
         if incident.isActive, account.can(.closeIncident) {
-            HoldToConfirmButton(title: working ? "Ending…" : "Hold to end incident",
-                                color: Theme.danger,
-                                confirmedTitle: "Ending incident…") {
-                run { try await incidents.close() }
+            if account.isOffline {
+                // Ending needs AWS so every phone agrees; don't let it fail silently.
+                ActionLabel(title: "End incident · needs signal", icon: "wifi.slash", style: .secondary)
+                    .opacity(0.6)
+                    .accessibilityLabel("End incident, waiting for signal")
+            } else {
+                HoldToConfirmButton(title: working ? "Ending…" : "Hold to end incident",
+                                    color: Theme.danger,
+                                    confirmedTitle: "Ending incident…") {
+                    run { try await incidents.close() }
+                }
             }
         } else if !incident.isActive, account.can(.declareIncident) {
             startButton
@@ -112,8 +129,11 @@ struct IncidentStatusCard: View {
 
     private var startButton: some View {
         Button { starting = true } label: {
-            ActionLabel(title: "Start incident", icon: "flag.fill")
+            ActionLabel(title: account.isOffline ? "Start incident · needs signal" : "Start incident",
+                        icon: account.isOffline ? "wifi.slash" : "flag.fill")
         }
+        .disabled(account.isOffline)
+        .opacity(account.isOffline ? 0.6 : 1)
     }
 
     private func header(icon: String, color: Color, title: String, detail: String) -> some View {
@@ -138,6 +158,30 @@ struct IncidentStatusCard: View {
             defer { working = false }
             do { try await work() } catch { message = CloudAccount.message(error) }
         }
+    }
+}
+
+/// "Offline · last synced 3 min ago". Work keeps going on the phone and syncs
+/// when the signal comes back; nobody is signed out.
+struct OfflineBadge: View {
+    let lastOnline: Date?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "wifi.slash")
+            if let lastOnline {
+                Text("Offline · last synced ") + Text(lastOnline, style: .relative) + Text(" ago")
+            } else {
+                Text("Offline · waiting for signal")
+            }
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundColor(Theme.warning)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Theme.warning.opacity(0.12), in: Capsule())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Your work is saved on this phone and syncs when you're back online")
     }
 }
 
