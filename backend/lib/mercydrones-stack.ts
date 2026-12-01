@@ -126,20 +126,22 @@ export class MercyDronesStack extends Stack {
         'sts:AssumeRoleWithWebIdentity',
       );
 
-    const roleFor = (id: string, description: string, canCommand: boolean) =>
+    // Both roles can only watch over IoT; pilots fly through the drone-control
+    // API, which reads the pilot group from the sign-in token.
+    const roleFor = (id: string, description: string) =>
       new iam.Role(this, id, {
         description,
         assumedBy: assumedBySignedIn(),
         inlinePolicies: {
           iot: iam.PolicyDocument.fromJson({
             Version: '2012-10-17',
-            Statement: appStatements(arnParts, canCommand),
+            Statement: appStatements(arnParts),
           }),
         },
       });
 
-    const responderRole = roleFor('ResponderRole', 'MercyDrones responder: watch drones, no commands', false);
-    const pilotRole = roleFor('PilotRole', 'MercyDrones pilot: watch drones and send commands', true);
+    const responderRole = roleFor('ResponderRole', 'MercyDrones responder: watch drones');
+    const pilotRole = roleFor('PilotRole', 'MercyDrones pilot: watch drones (commands go through the drone-control API)');
 
     // Lower precedence wins, so someone in both groups gets the pilot role.
     new cognito.CfnUserPoolGroup(this, 'PilotGroup', {

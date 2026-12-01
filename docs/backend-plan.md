@@ -133,7 +133,10 @@ the override.
   through the `cognito:preferred_role` claim:
   - `ResponderRole`: connect to IoT, subscribe/receive on `mercy/{incident}/...`,
     get shadows, connect to KVS as a viewer, call the HTTP API
-  - `PilotRole`: everything in `ResponderRole`, plus publish on `.../cmd`
+  - `PilotRole`: the same as `ResponderRole` over IoT. Pilots send commands
+    through the drone-control HTTP API (it checks the `pilot` group in the
+    sign-in token, validates the command and logs it); no app user may publish
+    on `.../cmd` directly, so every command is in the audit trail.
 - **Two gotchas that will block you if missed:**
   1. For **authenticated** Cognito identities, IoT Core checks **both** the IAM
      role **and** an IoT policy attached to that Cognito identity. After login
@@ -158,7 +161,7 @@ but keep it in every topic so multiple incidents don't need a migration later.
 | `drones/{droneId}/telemetry` | drone → app | 0 | 1 Hz in flight, 0.1 Hz on the ground | position, altitude, heading, speed, battery, status |
 | `drones/{droneId}/detections` | drone → cloud + app | 1 | when something happens | fire / smoke / person event |
 | `drones/{droneId}/status` | drone → app | 1, **retained** | on change, plus the Last Will | `{online, status}` |
-| `drones/{droneId}/cmd` | app → drone | 1 | on demand | command |
+| `drones/{droneId}/cmd` | drone-control API → drone | 1 | on demand | command (the app sends it over HTTPS; only the API's Lambda may publish here) |
 | `drones/{droneId}/cmd/ack` | drone → app | 1 | per command | accepted / rejected / done |
 | `sync/changed` | Lambda → app | 0 | per change | `{kind: "annotations" \| "log"}` so the app pulls right away |
 | `$aws/things/{droneId}/shadow/name/state/...` | drone → shadow | 1 | on change or every 30 s | last known state (see below) |
@@ -332,7 +335,7 @@ group. Shared code in a layer.
 | `Cloud/CloudLogSync.swift` | `IncidentLogSync` | `POST`/`GET` above. On `sync/changed` it calls `IncidentLog.refresh()` |
 | `Cloud/DetectionFeed.swift` | new protocol | Replaces `Detection.zoneA` mocks with live detections |
 | `Cloud/DroneVideoView.swift` | – | KVS viewer in a `UIViewRepresentable` |
-| `Cloud/DroneCommander.swift` | – | Publishes commands, waits for the `ack` (10 s timeout), shown only to `pilot` users |
+| `DroneControl.swift` *(built)* | – | Sends commands to the drone-control HTTP API and shows each `ack` from the CommandLog, pilots only |
 
 Wiring in `MercyDronesApp.init()`: pass `PrototypeStore(feed: IoTFleetFeed(...))`,
 `IncidentLog(sync: CloudLogSync(...))`, `MapAnnotationStore(log:, sync: CloudAnnotationSync(...))`.

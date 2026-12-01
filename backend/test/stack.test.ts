@@ -46,14 +46,16 @@ test('drones cannot send commands to anyone, including themselves', () => {
   for (const r of resourcesFor('iot:Publish')) assert.ok(!r.endsWith('/cmd'), r);
 });
 
-test('only the pilot role can publish commands', () => {
+test('no app user can publish commands over MQTT: only the logged API can', () => {
   const template = synth();
   const roles = template.findResources('AWS::IAM::Role');
-  const publishesCommands = (logicalId: string) =>
-    JSON.stringify(roles[logicalId].Properties.Policies).includes('/cmd"');
-  const id = (name: string) => Object.keys(roles).find((k) => k.startsWith(name))!;
-  assert.equal(publishesCommands(id('PilotRole')), true);
-  assert.equal(publishesCommands(id('ResponderRole')), false);
+  for (const name of ['PilotRole', 'ResponderRole']) {
+    const id = Object.keys(roles).find((k) => k.startsWith(name))!;
+    assert.ok(!JSON.stringify(roles[id].Properties.Policies).includes('iot:Publish'), name);
+  }
+  const iotPolicies = template.findResources('AWS::IoT::Policy');
+  const app = Object.entries(iotPolicies).find(([id]) => id.startsWith('AppPolicy'))![1] as any;
+  assert.ok(!JSON.stringify(app.Properties.PolicyDocument).includes('iot:Publish'));
 });
 
 test('identity pool is sign-in only and maps roles from the token', () => {

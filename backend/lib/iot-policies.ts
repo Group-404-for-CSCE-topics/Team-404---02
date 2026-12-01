@@ -84,11 +84,15 @@ export function dronePolicy(p: ArnParts): PolicyDocument {
   };
 }
 
-/** Responder (app) permissions. With `canCommand`, also allows sending drone
- *  commands. Used both as the IAM role policy and, with `canCommand: true`, as
- *  the IoT policy attached to each Cognito identity: IoT Core requires both to
- *  allow an action, so the IAM role is what tells pilots from responders. */
-export function appStatements(p: ArnParts, canCommand: boolean): Statement[] {
+/** App permissions for every signed-in user: watch only. Used both as the IAM
+ *  role policy and as the IoT policy attached to each Cognito identity (IoT
+ *  Core requires both to allow an action).
+ *
+ *  Nobody gets iot:Publish on command topics: commands go only through the
+ *  drone-control API (lib/drone-control.ts), which checks the pilot group,
+ *  validates each command and logs it. A direct MQTT route would skip all of
+ *  that. Only that API's Lambda may publish commands. */
+export function appStatements(p: ArnParts): Statement[] {
   const statements: Statement[] = [
     {
       // Client ID: app-<identityId>-<random>, unique per connection.
@@ -113,18 +117,11 @@ export function appStatements(p: ArnParts, canCommand: boolean): Statement[] {
       Resource: [arn(p, 'thing/*')],
     },
   ];
-  if (canCommand) {
-    statements.push({
-      Effect: 'Allow',
-      Action: ['iot:Publish'],
-      Resource: [arn(p, `topic/${ROOT}/*/drones/*/cmd`)],
-    });
-  }
   return statements;
 }
 
 export function appIotPolicy(p: ArnParts): PolicyDocument {
-  return { Version: '2012-10-17', Statement: appStatements(p, true) };
+  return { Version: '2012-10-17', Statement: appStatements(p) };
 }
 
 /** Drone IDs become thing names, MQTT client IDs and topic levels, so they

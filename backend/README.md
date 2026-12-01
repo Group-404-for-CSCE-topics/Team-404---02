@@ -6,7 +6,7 @@ Phase 1 of [docs/backend-plan.md](../docs/backend-plan.md). One stack, `MercyDro
 |---|---|
 | Sign-in | Cognito User Pool (self sign-up with an emailed code, Lite plan; the team code in `/mercydrones/team-code` makes a new account a pilot), `pilot` and `responder` groups, an Identity Pool that maps each group to an IAM role |
 | Drone permissions | IoT policy `MercyDrones-drone`: a drone can only connect as itself and use its own topics and shadow |
-| App permissions | IoT policy `MercyDrones-app` (attached to each signed-in identity in Phase 2). Only `PilotRole` may publish commands |
+| App permissions | IoT policy `MercyDrones-app` (attached to each signed-in identity in Phase 2): watch only. No app user can publish commands over MQTT; commands go only through the drone-control API, which checks, logs and publishes them |
 | Data | DynamoDB on-demand tables `Annotations`, `IncidentLog`, `Detections`, `Devices` (point-in-time recovery on) |
 | Cost alarm | $25/month AWS Budget emailing at $10 actual, $25 actual and $25 forecast |
 | Drone controller | HTTP API (Cognito sign-in) → Lambda that checks, publishes and logs every pilot command; `CommandLog` table; log group `/mercydrones/drone-control`; IoT rule that records drone acks; dashboard `MercyDrones-DroneControl` |
