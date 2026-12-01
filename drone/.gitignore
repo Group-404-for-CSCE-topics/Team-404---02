@@ -1,0 +1,4 @@
+# Drone certificates and private keys: never commit.
+certs/
+.venv/
+__pycache__/

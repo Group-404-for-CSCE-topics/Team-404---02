@@ -1,9 +1,16 @@
-// Google Maps API key wiring. Don't put the key in this file — it's committed.
+// Google Maps API key and AWS settings. Don't put real values in this file — it's committed.
 //
 // Create Secrets.xcconfig next to this file (it's gitignored) containing:
 //   GOOGLE_MAPS_API_KEY = your-key-here
+//   MERCY_DRONE_API_ID = abc123defg        (DroneApiId from `npx cdk deploy`)
+//   MERCY_COGNITO_CLIENT_ID = 1a2b3c...    (UserPoolClientId from `npx cdk deploy`)
 //
-// Without it the app still builds and shows the offline map.
+// Without it the app still builds: the map works offline, and the drone
+// controller asks for the AWS values in its sign-in sheet instead.
+// (IDs, not URLs: xcconfig treats // as a comment.)
 
 GOOGLE_MAPS_API_KEY =
+MERCY_AWS_REGION = us-west-2
+MERCY_DRONE_API_ID =
+MERCY_COGNITO_CLIENT_ID =
 #include? "Secrets.xcconfig"
