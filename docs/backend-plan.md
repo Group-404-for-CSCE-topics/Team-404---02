@@ -3,7 +3,7 @@
 How the drones and the iOS app find each other and exchange position, video,
 fire/person detections, map pins, the incident log, and commands.
 
-Status: **Phase 1 built, not yet deployed** (see [backend/README.md](../backend/README.md)
+Status: **Phase 1 and the drone controller (step 8) built, not yet deployed** (see [backend/README.md](../backend/README.md)
 and `drone/sim.py`). Region: **us-west-2** (closest to the default incident site
 in LA). Everything lives in one region and one CDK app.
 
@@ -90,11 +90,20 @@ the flight controller:
 - **Link:** an LTE/5G modem (USB or HAT) with a data SIM. See §8 for when
   there's no cell coverage.
 
-**Safety rule:** flight safety never depends on the cloud. Commands sent through
-AWS are high-level only (go to a point, hover, return home, drop the payload).
-The flight controller enforces the geofence, battery return-to-home, and what to
-do when the link drops (hover, then return home after N seconds). There is no
-joystick-style control over cellular.
+**Safety rule:** flight safety never depends on the cloud. The flight
+controller enforces the geofence, battery return-to-home, and what to do when
+the link drops (hover, then return home after N seconds).
+
+Manual flight from the app's controller (`move`) is built so that losing the
+cloud can only ever stop the drone, never keep it moving. Each stick input
+lasts at most 2 s (the app sends 1 s, re-sent every 250 ms while held) and
+expires 3 s after it is issued. The drone then hovers on its own (a dead-man
+timer in `drone/dronecore.py`, and again in the Arduino sketch). ArduPilot
+also stops after 3 s without a velocity target. Stale or out-of-order stick
+input is refused, and a low-battery return can't be overridden. Expect
+200–500 ms of delay over LTE: fine for positioning a camera, too slow for
+flying near obstacles. Keep a line-of-sight pilot with a radio transmitter as
+the override.
 
 ---
 
@@ -211,7 +220,11 @@ but keep it in every topic so multiple incidents don't need a migration later.
 { "v": 1, "commandId": "uuid", "type": "goto", "lat": 34.05, "lon": -118.24, "altM": 40,
   "issuedBy": "<cognito sub>", "expiresAt": "2026-11-16T18:21:00Z" }
 ```
-- Types: `goto`, `hover`, `return_home`, `drop_payload`, `video_start`, `video_stop`.
+- Types: `goto`, `hover`, `return_home`, `drop_payload`, `video_start`, `video_stop`,
+  and for the manual controller `takeoff {altM}`, `land`, and
+  `move {forward, right, up, yaw (each -1…1), speedMps, durationMs}`.
+- Every command from the controller API also carries `issuedAtMs`. A `move`
+  issued before the newest command the drone already obeyed is refused as stale.
 - The drone **rejects** a command if `expiresAt` has passed (a stale command
   replayed after a reconnect must never run), if `commandId` has already been
   seen, or if the flight controller refuses it. It always sends an `ack`.
@@ -401,9 +414,11 @@ laptop with a real cert, so app and backend work never waits on hardware.
    or HEF on Hailo) plus a thermal fire threshold, tracker, and geo-projection.
    *Demo:* walk in front of the drone and a pin appears within about 10 m of
    where you stand.
-8. **Commands:** `DroneCommander`, the drone's ack logic, and pilot-only IAM.
-   *Demo:* a `return_home` from the app, with the ack shown. Test on the
-   ground with props off first.
+8. **Commands** *(built early, over HTTPS instead of MQTT)*: the drone
+   controller (`DroneControllerView.swift`, `backend/lib/drone-control.ts`,
+   `drone/agent.py` + adapters). *Demo:* fly SIM-01 with the sticks and watch
+   each command in the IoT MQTT test client, CloudWatch and DynamoDB. Test
+   real hardware on the ground with props off first.
 9. **Hardening:** pull the SIM mid-flight (the Last Will fires, the app shows
    "link lost", and the queue drains on reconnect); load-test with 20
    simulated drones; review IAM; add CloudWatch alarms on the rule's

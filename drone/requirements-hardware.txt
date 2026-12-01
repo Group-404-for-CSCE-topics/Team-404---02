@@ -1,0 +1,3 @@
+# Only on a companion computer flying real hardware (agent.py).
+pymavlink==2.4.47
+pyserial==3.5

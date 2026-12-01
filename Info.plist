@@ -5,5 +5,12 @@
 	<!-- Merged with the generated Info.plist. Value comes from Maps.xcconfig / Secrets.xcconfig. -->
 	<key>GMSApiKey</key>
 	<string>$(GOOGLE_MAPS_API_KEY)</string>
+	<!-- Drone controller (DroneControl.swift). Values come from Maps.xcconfig / Secrets.xcconfig. -->
+	<key>MercyAwsRegion</key>
+	<string>$(MERCY_AWS_REGION)</string>
+	<key>MercyDroneApiId</key>
+	<string>$(MERCY_DRONE_API_ID)</string>
+	<key>MercyCognitoClientId</key>
+	<string>$(MERCY_COGNITO_CLIENT_ID)</string>
 </dict>
 </plist>

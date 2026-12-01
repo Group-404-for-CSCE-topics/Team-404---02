@@ -64,7 +64,8 @@ test('identity pool is sign-in only and maps roles from the token', () => {
   });
   template.hasResourceProperties('AWS::Cognito::UserPoolGroup', { GroupName: 'pilot', Precedence: 0 });
   template.hasResourceProperties('AWS::Cognito::UserPool', {
-    AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
+    AdminCreateUserConfig: { AllowAdminCreateUserOnly: false },
+    LambdaConfig: { PreSignUp: Match.anyValue(), PostConfirmation: Match.anyValue() },
   });
   template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
     GenerateSecret: false,
@@ -72,9 +73,19 @@ test('identity pool is sign-in only and maps roles from the token', () => {
   });
 });
 
-test('roles trust only signed-in identities from this identity pool', () => {
+test('sign-up trigger may only add to groups and read the team code', () => {
+  const policies = synth().findResources('AWS::IAM::Policy');
+  const policy = Object.entries(policies).find(([id]) => id.startsWith('SignUpTriggers'))![1] as any;
+  const actions = policy.Properties.PolicyDocument.Statement.flatMap((s: any) => [s.Action].flat()).sort();
+  assert.deepEqual(actions, ['cognito-idp:AdminAddUserToGroup', 'ssm:GetParameter']);
+  assert.match(JSON.stringify(policy), /parameter\/mercydrones\/team-code/);
+});
+
+test('app roles trust only signed-in identities from this identity pool', () => {
   const roles = synth().findResources('AWS::IAM::Role');
-  for (const role of Object.values(roles)) {
+  const appRoles = Object.entries(roles).filter(([id]) => id.startsWith('PilotRole') || id.startsWith('ResponderRole'));
+  assert.equal(appRoles.length, 2);
+  for (const [, role] of appRoles) {
     const [statement] = role.Properties.AssumeRolePolicyDocument.Statement;
     assert.equal(statement.Action, 'sts:AssumeRoleWithWebIdentity');
     assert.deepEqual(statement.Condition['ForAnyValue:StringLike'], {
@@ -86,9 +97,9 @@ test('roles trust only signed-in identities from this identity pool', () => {
   }
 });
 
-test('four on-demand tables with point-in-time recovery', () => {
+test('five on-demand tables (four data + CommandLog) with point-in-time recovery', () => {
   const template = synth();
-  template.resourceCountIs('AWS::DynamoDB::GlobalTable', 4);
+  template.resourceCountIs('AWS::DynamoDB::GlobalTable', 5);
   template.allResourcesProperties('AWS::DynamoDB::GlobalTable', {
     BillingMode: 'PAY_PER_REQUEST',
     Replicas: [Match.objectLike({ PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true } })],
@@ -101,6 +112,11 @@ test('budget exists only when an email is given', () => {
   template.hasResourceProperties('AWS::Budgets::Budget', {
     Budget: { BudgetLimit: { Amount: 25, Unit: 'USD' }, TimeUnit: 'MONTHLY' },
   });
+  // A new email must give a new name, or AWS refuses the replacement budget.
+  const name = (email: string) =>
+    (Object.values(synth(email).findResources('AWS::Budgets::Budget'))[0] as any).Properties.Budget.BudgetName;
+  assert.notEqual(name('a@example.com'), name('b@example.com'));
+  assert.equal(name('a@example.com'), name('A@example.com'));
 });
 
 test('drone IDs reject MQTT wildcards and separators', () => {

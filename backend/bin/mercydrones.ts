@@ -12,5 +12,6 @@ new MercyDronesStack(app, 'MercyDrones', {
   },
   budgetEmail: context('budgetEmail'),
   monthlyBudgetUsd: Number(context('monthlyBudgetUsd') ?? 25),
+  incidentId: context('incidentId') ?? 'default',
   description: 'MercyDrones backend: sign-in, IoT permissions, tables (docs/backend-plan.md)',
 });

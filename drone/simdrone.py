@@ -6,87 +6,42 @@ shapes follow docs/backend-plan.md section 4. Runs on Python 3.9+.
 
 from __future__ import annotations
 
-import json
 import math
 import random
 import uuid
-from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
+
+from dronecore import (AIRBORNE, CHARGING, DOCKED, GEOFENCE_M, HOVERING, IN_FLIGHT, MANUAL_FLOOR_M, MAX_ALT_M,
+                       MIN_ALT_M, M_PER_DEG, Command, CommandBook, DroneMessages, Move, bearing_deg, distance_m, iso,
+                       offset, parse_iso)
+
+__all__ = ["SimDrone", "SITE", "HOME", "GEOFENCE_M", "AIRBORNE", "IN_FLIGHT", "HOVERING", "DOCKED", "CHARGING",
+           "MIN_ALT_M", "MAX_ALT_M", "M_PER_DEG", "iso", "parse_iso", "offset", "distance_m", "bearing_deg"]
 
 # Same point the app's map opens on (IncidentSite.center in IncidentMap.swift).
 SITE = (34.0502, -118.2403)
 # Docking pad about 300 m south of the site.
 HOME = (34.0475, -118.2403)
 
-M_PER_DEG = 111_320.0
 CRUISE_ALT_M = 40.0
 CRUISE_SPEED_MPS = 6.0
 CLIMB_MPS = 3.0
 ORBIT_RADIUS_M = 200.0
-GEOFENCE_M = 2_000.0  # goto targets must be this close to HOME
-MIN_ALT_M, MAX_ALT_M = 5.0, 120.0  # 120 m is about the US 400 ft limit
 RETURN_AT_BATTERY = 35.0  # leaves ~15 % on landing from the far side of the orbit
 ARRIVED_M = 3.0
-
-IN_FLIGHT, HOVERING, DOCKED, CHARGING = "in_flight", "hovering", "docked", "charging"
-AIRBORNE = {IN_FLIGHT, HOVERING}
-
-
-def iso(t: float) -> str:
-    """ISO 8601 UTC with whole seconds. The app's JSONDecoder (.iso8601)
-    rejects fractional seconds, so never send them."""
-    return datetime.fromtimestamp(int(t), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def parse_iso(text: Any) -> Optional[float]:
-    if not isinstance(text, str):
-        return None
-    try:
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-    except ValueError:
-        return None
-
-
-def offset(lat: float, lon: float, north_m: float, east_m: float) -> Tuple[float, float]:
-    return (lat + north_m / M_PER_DEG,
-            lon + east_m / (M_PER_DEG * math.cos(math.radians(lat))))
-
-
-def distance_m(a: Tuple[float, float], b: Tuple[float, float]) -> float:
-    """Flat-earth distance; accurate to well under 1 % at incident scale."""
-    north = (b[0] - a[0]) * M_PER_DEG
-    east = (b[1] - a[1]) * M_PER_DEG * math.cos(math.radians(a[0]))
-    return math.hypot(north, east)
-
-
-def bearing_deg(a: Tuple[float, float], b: Tuple[float, float]) -> float:
-    north = (b[0] - a[0]) * M_PER_DEG
-    east = (b[1] - a[1]) * M_PER_DEG * math.cos(math.radians(a[0]))
-    return math.degrees(math.atan2(east, north)) % 360
-
-
-def _number(value: Any) -> Optional[float]:
-    # bool is an int in Python; a command with "lat": true is malformed.
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value) if math.isfinite(value) else None
-
-
-def _reject_constant(name: str) -> Any:
-    raise ValueError(f"{name} is not valid JSON")
+PAD_M = 10.0  # it only charges when landed this close to HOME
 
 
 @dataclass
-class SimDrone:
+class SimDrone(DroneMessages):
     drone_id: str
     incident_id: str = "default"
     drain_per_s: float = 0.2  # % battery per second airborne (~6 min flights)
     charge_per_s: float = 2.0  # % per second on the pad
     detection_every_s: float = 0.0  # mean seconds between detections; 0 = off
-    # Take off again once charged. Turned off by a return_home command, so a
-    # drone a pilot sent home stays home until it gets a goto.
+    # Take off again once charged. Turned off by a return_home, takeoff or
+    # land command, so a drone a pilot is flying never wanders off on patrol.
     auto_launch: bool = True
     rng: random.Random = field(default_factory=random.Random)
 
@@ -97,29 +52,30 @@ class SimDrone:
     speed_mps: float = 0.0
     battery: float = 100.0
     status: str = DOCKED
-    mode: str = "ground"  # ground | patrol | goto | hover | return
+    mode: str = "ground"  # ground | patrol | goto | hover | return | takeoff | land | manual
     seq: int = 0
 
     target: Optional[Tuple[float, float, float]] = None
     hover_until: Optional[float] = None
     orbit_angle: float = math.pi  # start on the south side, nearest HOME
     next_track_id: int = 1
+    forced_return: bool = False  # low battery: the pilot can't fly it any more
 
-    _acks: "OrderedDict[str, Dict[str, Any]]" = field(default_factory=OrderedDict)
+    # Manual flight: the latest stick input and when it runs out (dead-man).
+    manual: Move = field(default_factory=Move)
+    manual_until: float = float("-inf")
+    last_pilot_at: Optional[float] = None
+
+    book: CommandBook = field(init=False)
     _last_telemetry: float = float("-inf")
     _last_shadow: float = float("-inf")
     _shadow_status: Optional[str] = None
     _shadow_battery: Optional[float] = None
 
+    def __post_init__(self) -> None:
+        self.book = CommandBook(self.drone_id)
+
     # ------------------------------------------------------------- flight
-
-    @property
-    def position(self) -> Tuple[float, float]:
-        return (self.lat, self.lon)
-
-    @property
-    def airborne(self) -> bool:
-        return self.status in AIRBORNE
 
     def step(self, dt: float, now: float) -> None:
         if not self.airborne:
@@ -127,9 +83,8 @@ class SimDrone:
             return
 
         self.battery = max(0.0, self.battery - self.drain_per_s * dt)
-        if self.battery <= RETURN_AT_BATTERY and self.mode != "return":
-            self.mode = "return"
-            self.target = None
+        if self.battery <= RETURN_AT_BATTERY and self.mode not in ("return", "land"):
+            self.mode, self.target, self.forced_return = "return", None, True
 
         if self.mode == "patrol":
             self._patrol(dt, now)
@@ -142,13 +97,30 @@ class SimDrone:
             self._hold()
             if self.hover_until is not None and now >= self.hover_until:
                 self.mode, self.hover_until = "patrol", None
+        elif self.mode == "manual":
+            if now >= self.manual_until:
+                self.mode = "hover"  # Dead-man: no fresh stick input, so stop and hold.
+                self._hold()
+            else:
+                self._fly_manual(dt)
+        elif self.mode == "takeoff":
+            self._hold()
+            self._climb_toward(self.target[2] if self.target else CRUISE_ALT_M, dt)
+            if self.target is None or self.alt_m == self.target[2]:
+                self.mode, self.target = "hover", None
+        elif self.mode == "land":
+            self._hold()
+            self._climb_toward(0.0, dt)
+            if self.alt_m <= 0.0:
+                self._touch_down()
+                return
         elif self.mode == "return":
             if self._fly_toward(HOME, dt):
                 # Over the pad: land.
                 self._climb_toward(0.0, dt)
                 self.speed_mps = 0.0
                 if self.alt_m <= 0.0:
-                    self.status, self.mode = DOCKED, "ground"
+                    self._touch_down()
                     return
 
         self.status = HOVERING if self.mode == "hover" or self.speed_mps == 0.0 else IN_FLIGHT
@@ -156,9 +128,13 @@ class SimDrone:
     def take_off(self) -> None:
         self.status, self.mode = IN_FLIGHT, "patrol"
 
+    def _touch_down(self) -> None:
+        self.status, self.mode, self.alt_m, self.speed_mps = DOCKED, "ground", 0.0, 0.0
+        self.forced_return = False
+
     def _ground(self, dt: float) -> None:
         self.speed_mps = 0.0
-        if self.battery < 100.0:
+        if self.battery < 100.0 and distance_m(self.position, HOME) <= PAD_M:
             self.status = CHARGING
             self.battery = min(100.0, self.battery + self.charge_per_s * dt)
         else:
@@ -179,6 +155,21 @@ class SimDrone:
     def _hold(self) -> None:
         self.speed_mps = 0.0
 
+    def _fly_manual(self, dt: float) -> None:
+        """Body-frame velocity from the sticks: forward is where the nose points."""
+        m = self.manual
+        self.heading_deg = (self.heading_deg + m.yaw_deg_s * dt) % 360
+        rad = math.radians(self.heading_deg)
+        north = (m.forward_mps * math.cos(rad) - m.right_mps * math.sin(rad)) * dt
+        east = (m.forward_mps * math.sin(rad) + m.right_mps * math.cos(rad)) * dt
+        moved = offset(self.lat, self.lon, north, east)
+        if distance_m(HOME, moved) <= GEOFENCE_M or distance_m(HOME, moved) < distance_m(HOME, self.position):
+            self.lat, self.lon = moved
+            self.speed_mps = math.hypot(m.forward_mps, m.right_mps)
+        else:
+            self.speed_mps = 0.0  # At the fence: hold there, but let the pilot fly back in.
+        self.alt_m = min(MAX_ALT_M, max(MANUAL_FLOOR_M, self.alt_m + m.up_mps * dt))
+
     def _climb_toward(self, alt: float, dt: float) -> None:
         step = CLIMB_MPS * dt
         self.alt_m = alt if abs(alt - self.alt_m) <= step else self.alt_m + math.copysign(step, alt - self.alt_m)
@@ -198,54 +189,6 @@ class SimDrone:
         return False
 
     # ----------------------------------------------------------- messages
-
-    def telemetry_due(self, now: float) -> bool:
-        """1 Hz in the air, every 10 s on the ground."""
-        return now - self._last_telemetry >= (1.0 if self.airborne else 10.0)
-
-    def telemetry(self, now: float) -> Dict[str, Any]:
-        self._last_telemetry = now
-        self.seq += 1
-        return {
-            "v": 1,
-            "droneId": self.drone_id,
-            "ts": int(now * 1000),
-            "seq": self.seq,
-            "lat": round(self.lat, 6),
-            "lon": round(self.lon, 6),
-            "altM": round(self.alt_m, 1),
-            "headingDeg": round(self.heading_deg) % 360,
-            "speedMps": round(self.speed_mps, 1),
-            "battery": int(self.battery),
-            "status": self.status,
-        }
-
-    def status_message(self, online: bool) -> Dict[str, Any]:
-        message: Dict[str, Any] = {"v": 1, "droneId": self.drone_id, "online": online}
-        if online:
-            message["status"] = self.status
-        return message
-
-    def shadow_due(self, now: float) -> bool:
-        """On status change, a 5-point battery change, or every 30 s in the air."""
-        return (self._shadow_status != self.status
-                or self._shadow_battery is None
-                or abs(self.battery - self._shadow_battery) >= 5.0
-                or (self.airborne and now - self._last_shadow >= 30.0))
-
-    def shadow_update(self, now: float) -> Dict[str, Any]:
-        self._last_shadow, self._shadow_status, self._shadow_battery = now, self.status, self.battery
-        return {"state": {"reported": {
-            "status": self.status,
-            "battery": int(self.battery),
-            "lat": round(self.lat, 6),
-            "lon": round(self.lon, 6),
-            "altM": round(self.alt_m, 1),
-            "lastSeen": iso(now),
-        }}}
-
-    def force_shadow(self) -> None:
-        self._shadow_status = None
 
     def maybe_detection(self, dt: float, now: float) -> Optional[Dict[str, Any]]:
         if not self.airborne or self.detection_every_s <= 0:
@@ -278,74 +221,63 @@ class SimDrone:
         """Validates and applies one command; returns the ack to publish.
         A repeated commandId (QoS 1 redelivery) gets its original ack back
         and is not applied twice."""
-        try:
-            command = json.loads(payload, parse_constant=_reject_constant)
-        except (ValueError, UnicodeDecodeError):
-            return self._ack(None, "rejected", now, "not valid JSON")
-        if not isinstance(command, dict):
-            return self._ack(None, "rejected", now, "not a JSON object")
+        return self.book.handle(payload, now, HOME, self._apply)
 
-        command_id = command.get("commandId")
-        if not isinstance(command_id, str) or not command_id:
-            return self._ack(None, "rejected", now, "missing commandId")
-        if command_id in self._acks:
-            return self._acks[command_id]
+    def _apply(self, command: Command, now: float) -> Tuple[str, Optional[str]]:
+        kind = command.type
+        if kind in ("move", "hover", "land", "takeoff"):
+            self.last_pilot_at = now
 
-        ack = self._apply(command, now)
-        self._acks[command_id] = ack
-        while len(self._acks) > 500:
-            self._acks.popitem(last=False)
-        return ack
-
-    def _apply(self, command: Dict[str, Any], now: float) -> Dict[str, Any]:
-        cid = command["commandId"]
-        reject = lambda reason: self._ack(cid, "rejected", now, reason)  # noqa: E731
-
-        if command.get("v") != 1:
-            return reject("unsupported version")
-        expires = parse_iso(command.get("expiresAt"))
-        if expires is None:
-            return reject("missing or malformed expiresAt")
-        if now >= expires:
-            return reject("expired")
-
-        kind = command.get("type")
+        if kind == "move":
+            if not self.airborne:
+                return "rejected", "on the ground: take off first"
+            if self.forced_return:
+                return "rejected", "battery low: returning home"
+            assert command.move is not None
+            if self.mode not in ("manual", "hover", "patrol", "goto", "return", "takeoff"):
+                return "rejected", f"busy ({self.mode})"
+            self.mode, self.target, self.hover_until = "manual", None, None
+            self.manual, self.manual_until = command.move, now + command.move.duration_s
+            self.auto_launch = False
+            return "accepted", None
+        if kind == "takeoff":
+            if self.airborne:
+                return "rejected", "already flying"
+            if self.battery <= RETURN_AT_BATTERY + 10:
+                return "rejected", "battery too low to take off"
+            self.status, self.mode = IN_FLIGHT, "takeoff"
+            self.target, self.hover_until, self.auto_launch = (self.lat, self.lon, float(command.alt_m or 10)), None, False
+            return "accepted", None
+        if kind == "land":
+            if not self.airborne:
+                return "rejected", "already on the ground"
+            self.mode, self.target, self.hover_until, self.auto_launch = "land", None, None, False
+            return "accepted", None
         if kind == "goto":
-            lat, lon = _number(command.get("lat")), _number(command.get("lon"))
-            alt = _number(command.get("altM", CRUISE_ALT_M))
-            if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
-                return reject("lat/lon missing or out of range")
-            if alt is None or not (MIN_ALT_M <= alt <= MAX_ALT_M):
-                return reject(f"altM must be {MIN_ALT_M:g}-{MAX_ALT_M:g}")
-            if distance_m(HOME, (lat, lon)) > GEOFENCE_M:
-                return reject("outside geofence")
+            if self.forced_return:
+                return "rejected", "battery low: returning home"
             if not self.airborne:
                 self.take_off()
             self.auto_launch = True
-            self.mode, self.target, self.hover_until = "goto", (lat, lon, alt), None
-            return self._ack(cid, "accepted", now)
+            self.mode, self.target, self.hover_until = "goto", (command.lat, command.lon, command.alt_m), None
+            return "accepted", None
         if kind == "hover":
             if not self.airborne:
-                return reject("on the ground")
+                return "rejected", "on the ground"
+            if self.forced_return:
+                return "rejected", "battery low: returning home"
             self.mode, self.target, self.hover_until = "hover", None, None
-            return self._ack(cid, "accepted", now)
+            return "accepted", None
         if kind == "return_home":
             if not self.airborne:
-                return reject("already on the ground")
+                return "rejected", "already on the ground"
             self.mode, self.target, self.hover_until = "return", None, None
             self.auto_launch = False
-            return self._ack(cid, "accepted", now)
+            return "accepted", None
         if kind == "drop_payload":
             if not self.airborne:
-                return reject("on the ground")
-            return self._ack(cid, "done", now)
+                return "rejected", "on the ground"
+            return "done", None
         if kind in ("video_start", "video_stop"):
-            return reject("no camera in the simulator")
-        return reject("unknown command type")
-
-    def _ack(self, command_id: Optional[str], result: str, now: float, reason: Optional[str] = None) -> Dict[str, Any]:
-        ack: Dict[str, Any] = {"v": 1, "commandId": command_id, "droneId": self.drone_id,
-                               "result": result, "createdAt": iso(now)}
-        if reason:
-            ack["reason"] = reason
-        return ack
+            return "rejected", "no camera in the simulator"
+        return "rejected", "unknown command type"

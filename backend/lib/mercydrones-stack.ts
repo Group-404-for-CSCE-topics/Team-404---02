@@ -3,20 +3,29 @@
 // with scripts/register-drone.ts, so their private keys never pass through
 // CloudFormation.
 
-import { Annotations, Aws, CfnOutput, RemovalPolicy, Stack, StackProps } from 'aws-cdk-lib';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { Annotations, Aws, CfnOutput, Duration, RemovalPolicy, Stack, StackProps } from 'aws-cdk-lib';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as iot from 'aws-cdk-lib/aws-iot';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { Construct } from 'constructs';
+import { DroneControl, LOG_GROUP_NAME } from './drone-control.ts';
 import { appIotPolicy, appStatements, ArnParts, dronePolicy } from './iot-policies.ts';
+
+/** SSM SecureString holding the team code that makes a new account a pilot. */
+export const TEAM_CODE_PARAMETER = '/mercydrones/team-code';
 
 export interface MercyDronesStackProps extends StackProps {
   /** Budget alert emails go here. Without it, no budget is created. */
   budgetEmail?: string;
   /** Monthly budget in USD. Alerts fire at 40 % (actual), 100 % (actual) and 100 % (forecast). */
   monthlyBudgetUsd: number;
+  /** Incident the drone controller sends commands under (topic level 2). */
+  incidentId?: string;
 }
 
 export class MercyDronesStack extends Stack {
@@ -47,9 +56,38 @@ export class MercyDronesStack extends Stack {
 
     // ------------------------------------------------------------ Cognito
 
+    // Anyone with the app can create an account (email code to confirm), but it
+    // can only watch. It becomes a pilot only with the team code (lambda/signup),
+    // or when an admin adds it to the pilot group.
+    const signUpTriggers = new lambda.Function(this, 'SignUpTriggers', {
+      description: 'MercyDrones sign-up: checks the team code and makes code holders pilots',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      memorySize: 128,
+      timeout: Duration.seconds(5),
+      code: lambda.Code.fromAsset(fileURLToPath(new URL('../lambda/signup', import.meta.url))),
+      handler: 'handler.handler',
+      environment: { TEAM_CODE_PARAMETER, PILOT_GROUP: 'pilot' },
+    });
+    signUpTriggers.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'],
+        resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${TEAM_CODE_PARAMETER}`],
+      }),
+    );
+    // userpool/* rather than this pool's ARN: the pool refers to the function
+    // (as a trigger), so the function's policy can't refer back to the pool.
+    signUpTriggers.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['cognito-idp:AdminAddUserToGroup'],
+        resources: [`arn:${Aws.PARTITION}:cognito-idp:${Aws.REGION}:${Aws.ACCOUNT_ID}:userpool/*`],
+      }),
+    );
+
     const userPool = new cognito.UserPool(this, 'Responders', {
-      // Responders are invited by an admin; strangers can't sign up.
-      selfSignUpEnabled: false,
+      selfSignUpEnabled: true,
+      userVerification: { emailStyle: cognito.VerificationEmailStyle.CODE },
+      lambdaTriggers: { preSignUp: signUpTriggers, postConfirmation: signUpTriggers },
       signInAliases: { email: true },
       autoVerify: { email: true },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
@@ -60,7 +98,9 @@ export class MercyDronesStack extends Stack {
     });
 
     const appClient = userPool.addClient('iOSApp', {
-      authFlows: { userSrp: true },
+      // userPassword: the app signs in with Cognito's plain HTTPS API (no SDK);
+      // the password still only travels over TLS to Cognito.
+      authFlows: { userSrp: true, userPassword: true },
       generateSecret: false, // Mobile apps can't keep a secret.
       preventUserExistenceErrors: true,
     });
@@ -150,6 +190,17 @@ export class MercyDronesStack extends Stack {
     // APNs endpoint per signed-in device, for push alerts (Phase 4)
     const devices = table('Devices', 'identityId');
 
+    // ---------------------------------------------------- Drone controller
+
+    // HTTP API + Lambda that publishes pilot commands and logs every one of
+    // them (lib/drone-control.ts).
+    const control = new DroneControl(this, 'DroneControl', {
+      userPool,
+      appClient,
+      incidentId: props.incidentId ?? 'default',
+      removalPolicy,
+    });
+
     // ------------------------------------------------------------- Budget
 
     if (props.budgetEmail) {
@@ -164,7 +215,9 @@ export class MercyDronesStack extends Stack {
       });
       new budgets.CfnBudget(this, 'MonthlyBudget', {
         budget: {
-          budgetName: `${this.stackName}-monthly`,
+          // Changing the email replaces the budget, and AWS can't create the new
+          // one while the old one still has the same name, so the name follows the email.
+          budgetName: `${this.stackName}-monthly-${createHash('sha256').update(props.budgetEmail.toLowerCase()).digest('hex').slice(0, 8)}`,
           budgetType: 'COST',
           timeUnit: 'MONTHLY',
           budgetLimit: { amount: props.monthlyBudgetUsd, unit: 'USD' },
@@ -191,5 +244,14 @@ export class MercyDronesStack extends Stack {
     out('IncidentLogTable', incidentLog.tableName);
     out('DetectionsTable', detections.tableName);
     out('DevicesTable', devices.tableName);
+    out('TeamCodeParameter', TEAM_CODE_PARAMETER);
+    out('DroneApiUrl', control.apiUrl);
+    out('DroneApiId', control.api.apiId);
+    out('CommandLogTable', control.commandLog.tableName);
+    out('CommandLogGroup', LOG_GROUP_NAME);
+    out(
+      'DroneControlDashboard',
+      `https://${Aws.REGION}.console.aws.amazon.com/cloudwatch/home?region=${Aws.REGION}#dashboards/dashboard/${this.stackName}-DroneControl`,
+    );
   }
 }

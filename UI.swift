@@ -3,10 +3,12 @@
 //  MercyDrones — first responder console (UI prototype only)
 //
 //  Built from mercydrones-wireframes.html. Most buttons are placeholders:
-//  no flight control, camera, or payload logic is implemented. The real data
-//  is the live map (IncidentMap.swift), the pins and boundaries responders add
-//  to it (MapAnnotations.swift), the Alerts & log those feed (IncidentLog.swift),
-//  and the fleet (FleetFeed.swift), which stays empty until drones are connected.
+//  no camera or payload logic is implemented. The real data is the live map
+//  (IncidentMap.swift), the pins and boundaries responders add to it
+//  (MapAnnotations.swift), the Alerts & log those feed (IncidentLog.swift),
+//  the fleet (FleetFeed.swift), which stays empty until drones are connected,
+//  and the drone controller (DroneControllerView.swift, Fleet → Drone
+//  controller), which flies a drone through AWS.
 //
 //  Requires iOS 18+. The map uses the Google Maps SDK (see IncidentMap.swift
 //  and the README for the API key setup).
@@ -553,6 +555,11 @@ struct FleetView: View {
             }
         } bottom: {
             BottomActionBar {
+                NavigationLink {
+                    DroneControllerView()
+                } label: {
+                    ActionLabel(title: "Drone controller", icon: "gamecontroller", style: .secondary)
+                }
                 NavigationLink {
                     MissionSetupView()
                 } label: {

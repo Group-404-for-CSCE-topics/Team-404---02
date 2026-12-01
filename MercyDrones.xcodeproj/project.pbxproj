@@ -13,6 +13,8 @@
 		4D0000000000000000000019 /* MapAnnotations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D000000000000000000001A /* MapAnnotations.swift */; };
 		4D000000000000000000001E /* IncidentLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D000000000000000000001D /* IncidentLog.swift */; };
 		4D0000000000000000000020 /* FleetFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D000000000000000000001F /* FleetFeed.swift */; };
+		4D0000000000000000000022 /* DroneControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D0000000000000000000021 /* DroneControl.swift */; };
+		4D0000000000000000000024 /* DroneControllerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D0000000000000000000023 /* DroneControllerView.swift */; };
 		4D000000000000000000001B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4D000000000000000000001C /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -27,6 +29,8 @@
 		4D000000000000000000001A /* MapAnnotations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapAnnotations.swift; sourceTree = "<group>"; };
 		4D000000000000000000001D /* IncidentLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncidentLog.swift; sourceTree = "<group>"; };
 		4D000000000000000000001F /* FleetFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetFeed.swift; sourceTree = "<group>"; };
+		4D0000000000000000000021 /* DroneControl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneControl.swift; sourceTree = "<group>"; };
+		4D0000000000000000000023 /* DroneControllerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DroneControllerView.swift; sourceTree = "<group>"; };
 		4D000000000000000000001C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -51,6 +55,8 @@
 				4D000000000000000000001A /* MapAnnotations.swift */,
 				4D000000000000000000001D /* IncidentLog.swift */,
 				4D000000000000000000001F /* FleetFeed.swift */,
+				4D0000000000000000000021 /* DroneControl.swift */,
+				4D0000000000000000000023 /* DroneControllerView.swift */,
 				4D0000000000000000000017 /* Maps.xcconfig */,
 				0424BFD2309993DD00CC93A1 /* Secrets.xcconfig */,
 				4D0000000000000000000018 /* Info.plist */,
@@ -147,6 +153,8 @@
 				4D0000000000000000000019 /* MapAnnotations.swift in Sources */,
 				4D000000000000000000001E /* IncidentLog.swift in Sources */,
 				4D0000000000000000000020 /* FleetFeed.swift in Sources */,
+				4D0000000000000000000022 /* DroneControl.swift in Sources */,
+				4D0000000000000000000024 /* DroneControllerView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
