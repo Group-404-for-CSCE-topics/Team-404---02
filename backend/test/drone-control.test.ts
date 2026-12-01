@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
+import { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { FakeDynamo } from './fake-dynamo.ts';
 import { IoTClient } from '@aws-sdk/client-iot';
 import { IoTDataPlaneClient } from '@aws-sdk/client-iot-data-plane';
 import { MercyDronesStack } from '../lib/mercydrones-stack.ts';
@@ -111,14 +113,31 @@ stub(IoTDataPlaneClient, 'data', (command, input) => {
   if (command === 'GetRetainedMessageCommand') return { payload: json({ online: true, status: 'hovering' }) };
   return {};
 });
-stub(DynamoDBClient, 'dynamo', (command) => (command === 'QueryCommand' ? { Items: [] } : {}));
+let db = new FakeDynamo({ CommandLog: ['droneId', 'commandId'], DroneLocks: ['droneId'], Incidents: ['incidentId'], Log: ['incidentId', 'sk'] });
+const defaultDynamo = (command: string, input: any) => db.send(command, input);
+stub(DynamoDBClient, 'dynamo', defaultDynamo);
 
-process.env.COMMAND_LOG_TABLE = 'CommandLog';
+/** Live Cognito groups by username (the Lambda asks Cognito, not the token). */
+let groupsByUser: Record<string, string[]> = {};
+stub(CognitoIdentityProviderClient, 'cognito', (command, input) => {
+  if (command !== 'AdminListGroupsForUserCommand') throw new Error(command);
+  return { Groups: (groupsByUser[input.Username] ?? []).map((GroupName) => ({ GroupName })) };
+});
+
+Object.assign(process.env, {
+  COMMAND_LOG_TABLE: 'CommandLog',
+  USER_POOL_ID: 'pool',
+  LOCKS_TABLE: 'DroneLocks',
+  INCIDENTS_TABLE: 'Incidents',
+  LOG_TABLE: 'Log',
+});
 const lambda = await import('../lambda/drone-control/handler.mjs');
+const { clearGroupCache } = await import('../lambda/shared/cognito.mjs');
 /** HTTP routes always answer; only IoT rule invocations return nothing. */
 const handler = async (event: any) => (await lambda.handler(event))!;
 
-const pilot = { sub: 'sub-1', email: 'pilot@example.com', 'cognito:groups': '[pilot]' };
+const claimsFor = (username: string) => ({ sub: `sub-${username}`, 'cognito:username': username, email: `${username}@example.com` });
+const pilot = { ...claimsFor('pilot-1'), sub: 'sub-1', email: 'pilot@example.com' };
 const request = (routeKey: string, droneId: string | undefined, body: unknown, claims: object = pilot) => ({
   routeKey,
   pathParameters: droneId ? { droneId } : undefined,
@@ -129,6 +148,10 @@ const request = (routeKey: string, droneId: string | undefined, body: unknown, c
 beforeEach(() => {
   sent = [];
   shadows = {};
+  db = new FakeDynamo({ CommandLog: ['droneId', 'commandId'], DroneLocks: ['droneId'], Incidents: ['incidentId'], Log: ['incidentId', 'sk'] });
+  clearGroupCache();
+  lambda.clearIncidentCache();
+  groupsByUser = { 'pilot-1': ['pilot'], pilot2: ['pilot'], resp: ['responder'], fc: ['field_commander'], ic: ['incident_commander'] };
 });
 
 test('a pilot command is published to the drone topic, saved and logged', async () => {
@@ -164,12 +187,70 @@ test('a pilot command is published to the drone topic, saved and logged', async 
   assert.deepEqual(log._aws.CloudWatchMetrics[0].Metrics, [{ Name: 'CommandsSent', Unit: 'Count' }]);
 });
 
-test('responders can look but not fly', async () => {
+test('responders can look but not fly, whatever their token claims', async () => {
   const response = await handler(
-    request('POST /drones/{droneId}/commands', 'SIM-01', { type: 'hover' }, { sub: 's', 'cognito:groups': '[responder]' }),
+    request('POST /drones/{droneId}/commands', 'SIM-01', { type: 'hover' }, { ...claimsFor('resp'), 'cognito:groups': '[pilot]' }),
   );
   assert.equal(response.statusCode, 403);
   assert.equal(sent.filter((s) => s.command === 'PublishCommand').length, 0);
+});
+
+test('a pilot demoted in Cognito is refused once the 30 s role cache lapses', async () => {
+  const fly = () => handler(request('POST /drones/{droneId}/commands', 'SIM-01', { type: 'hover' }));
+  assert.equal((await fly()).statusCode, 202);
+  groupsByUser['pilot-1'] = ['responder'];
+  clearGroupCache();
+  assert.equal((await fly()).statusCode, 403);
+});
+
+test('commanders are not pilots: they fly only after an Emergency takeover', async () => {
+  const command = (who: string) =>
+    handler(request('POST /drones/{droneId}/commands', 'SIM-01', { type: 'hover' }, claimsFor(who)));
+  const before = await command('fc');
+  assert.equal(before.statusCode, 403);
+  assert.match(JSON.parse(before.body).error, /Emergency takeover/);
+
+  assert.equal((await handler(request('POST /drones/{droneId}/takeover', 'SIM-01', undefined, claimsFor('pilot2')))).statusCode, 403);
+  const takeover = await handler(request('POST /drones/{droneId}/takeover', 'SIM-01', undefined, claimsFor('fc')));
+  assert.equal(takeover.statusCode, 200);
+  // The drone is told to hover straight away, issued by the commander.
+  const stop = sent.filter((s) => s.command === 'PublishCommand').map((s) => JSON.parse(new TextDecoder().decode(s.input.payload)));
+  assert.deepEqual(stop.map((c) => [c.type, c.issuedBy]), [['hover', 'sub-fc']]);
+
+  assert.equal((await command('fc')).statusCode, 202);
+  const pilotBlocked = await handler(request('POST /drones/{droneId}/commands', 'SIM-01', { type: 'move', forward: 1 }));
+  assert.equal(pilotBlocked.statusCode, 409);
+  assert.match(JSON.parse(pilotBlocked.body).error, /fc@example.com \(Field Commander\) has taken over SIM-01/);
+  // Another commander can't silently grab it back and forth.
+  assert.equal((await handler(request('POST /drones/{droneId}/takeover', 'SIM-01', undefined, claimsFor('ic')))).statusCode, 409);
+  // Other drones are unaffected.
+  assert.equal((await handler(request('POST /drones/{droneId}/commands', 'SIM-02', { type: 'hover' }))).statusCode, 202);
+
+  const list = JSON.parse((await handler(request('GET /drones', undefined, undefined))).body).drones;
+  assert.equal(list.find((d: any) => d.droneId === 'SIM-01').takeover.byEmail, 'fc@example.com');
+  assert.equal(list.find((d: any) => d.droneId === 'SIM-02').takeover, null);
+
+  // The pilot can't release it; any commander can.
+  assert.equal((await handler(request('DELETE /drones/{droneId}/takeover', 'SIM-01', undefined))).statusCode, 403);
+  assert.equal((await handler(request('DELETE /drones/{droneId}/takeover', 'SIM-01', undefined, claimsFor('ic')))).statusCode, 200);
+  assert.equal((await handler(request('POST /drones/{droneId}/commands', 'SIM-01', { type: 'hover' }))).statusCode, 202);
+  assert.equal((await command('fc')).statusCode, 403);
+});
+
+test('a takeover during an incident is logged as urgent, with T+', async () => {
+  const startedAtMs = Date.now() - 65_000;
+  await db.send('PutItemCommand', { TableName: 'Incidents', Item: { incidentId: { S: 'ACTIVE' }, current: { S: 'INC-1' } } });
+  await db.send('PutItemCommand', { TableName: 'Incidents', Item: { incidentId: { S: 'INC-1' }, startedAtMs: { N: String(startedAtMs) } } });
+  await handler(request('POST /drones/{droneId}/takeover', 'SIM-01', undefined, claimsFor('ic')));
+  const [entry] = db.all('Log').map((i) => JSON.parse(String(i.data.S)));
+  assert.equal(entry.kind, 'drone_takeover');
+  assert.equal(entry.urgent, true);
+  assert.equal(entry.incidentId, 'INC-1');
+  assert.ok(entry.elapsedSeconds >= 65);
+  // Commands are tagged with the declared incident too.
+  const row = db.all('CommandLog')[0];
+  assert.equal(row.declaredIncidentId.S, 'INC-1');
+  assert.equal(row.issuedByRole.S, 'incident_commander');
 });
 
 test('invalid commands get a 400 and are never published', async () => {
@@ -192,26 +273,26 @@ test('GET /drones lists things sorted, with shadow and online status', async () 
   );
 });
 
-test('only pilots see who sent a command', async () => {
+test('only pilots and commanders see who sent a command', async () => {
   const row = { droneId: { S: 'SIM-01' }, commandId: { S: 'c-1' }, type: { S: 'hover' }, issuedByEmail: { S: 'pilot@example.com' } };
-  stub(DynamoDBClient, 'dynamo', (command) => (command === 'QueryCommand' ? { Items: [row] } : {}));
-  try {
-    const asPilot = await handler(request('GET /drones/{droneId}/commands', 'SIM-01', undefined));
-    assert.equal(JSON.parse(asPilot.body).commands[0].issuedByEmail, 'pilot@example.com');
-    for (const groups of ['[responder]', undefined]) {
-      const asWatcher = await handler(
-        request('GET /drones/{droneId}/commands', 'SIM-01', undefined, { sub: 's', 'cognito:groups': groups }),
-      );
-      assert.equal(asWatcher.statusCode, 200);
-      assert.equal(JSON.parse(asWatcher.body).commands[0].issuedByEmail, null);
-    }
-  } finally {
-    stub(DynamoDBClient, 'dynamo', (command) => (command === 'QueryCommand' ? { Items: [] } : {}));
+  await db.send('PutItemCommand', { TableName: 'CommandLog', Item: row });
+  const asPilot = await handler(request('GET /drones/{droneId}/commands', 'SIM-01', undefined));
+  assert.equal(JSON.parse(asPilot.body).commands[0].issuedByEmail, 'pilot@example.com');
+  const asCommander = await handler(request('GET /drones/{droneId}/commands', 'SIM-01', undefined, claimsFor('fc')));
+  assert.equal(JSON.parse(asCommander.body).commands[0].issuedByEmail, 'pilot@example.com');
+  for (const who of ['resp', 'nobody']) {
+    const asWatcher = await handler(request('GET /drones/{droneId}/commands', 'SIM-01', undefined, claimsFor(who)));
+    assert.equal(asWatcher.statusCode, 200);
+    assert.equal(JSON.parse(asWatcher.body).commands[0].issuedByEmail, null);
   }
 });
 
 test('acks from the IoT rule update the matching command row only', async () => {
+  await db.send('PutItemCommand', { TableName: 'CommandLog', Item: { droneId: { S: 'SIM-01' }, commandId: { S: 'c-1' } } });
   await handler({ ackDroneId: 'SIM-01', commandId: 'c-1', result: 'rejected', reason: 'expired', createdAt: '2026-11-30T18:12:04Z' });
+  await handler({ ackDroneId: 'SIM-01', commandId: 'not-ours', result: 'accepted' }); // no half rows
+  assert.equal(db.all('CommandLog').length, 1);
+  assert.equal(db.all('CommandLog')[0].ackResult.S, 'rejected');
   const update = sent.find((s) => s.command === 'UpdateItemCommand')!;
   assert.deepEqual(update.input.Key, { droneId: { S: 'SIM-01' }, commandId: { S: 'c-1' } });
   assert.equal(update.input.ConditionExpression, 'attribute_exists(commandId)');
@@ -227,17 +308,42 @@ const template = Template.fromStack(
   }),
 );
 
-test('every controller route needs a Cognito sign-in', () => {
+test('every route needs a Cognito sign-in', () => {
   const routes = template.findResources('AWS::ApiGatewayV2::Route');
-  assert.deepEqual(
-    Object.values(routes).map((r: any) => r.Properties.RouteKey).sort(),
-    ['GET /drones', 'GET /drones/{droneId}/commands', 'POST /drones/{droneId}/commands'],
-  );
+  const keys = Object.values(routes).map((r: any) => r.Properties.RouteKey);
+  for (const key of [
+    'GET /drones',
+    'GET /drones/{droneId}/commands',
+    'POST /drones/{droneId}/commands',
+    'POST /drones/{droneId}/takeover',
+    'DELETE /drones/{droneId}/takeover',
+    'POST /incidents',
+    'POST /missions',
+    'PUT /team/{username}/role',
+    'POST /team/codes',
+  ]) {
+    assert.ok(keys.includes(key), key);
+  }
+  assert.equal(keys.length, 5 + 18);
   for (const route of Object.values(routes)) assert.equal((route as any).Properties.AuthorizationType, 'JWT');
   template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
     StageName: '$default',
-    DefaultRouteSettings: { ThrottlingRateLimit: 25, ThrottlingBurstLimit: 50 },
+    DefaultRouteSettings: { ThrottlingRateLimit: 50, ThrottlingBurstLimit: 100 },
   });
+});
+
+test("the drone Lambda can't manage accounts, and the incidents Lambda can't reach drones", () => {
+  const policies = Object.entries(template.findResources('AWS::IAM::Policy'));
+  const actionsOf = (prefix: string) =>
+    policies
+      .filter(([id]) => id.startsWith(prefix))
+      .flatMap(([, p]: any) => p.Properties.PolicyDocument.Statement.flatMap((s: any) => [s.Action].flat()));
+  const drone = actionsOf('DroneControlHandler');
+  const incidents = actionsOf('IncidentsApiHandler');
+  assert.ok(drone.includes('cognito-idp:AdminListGroupsForUser'));
+  assert.ok(!drone.some((a: string) => /AdminAddUserToGroup|AdminRemoveUserFromGroup/.test(a)));
+  assert.ok(incidents.includes('cognito-idp:AdminAddUserToGroup'));
+  assert.ok(!incidents.some((a: string) => a.startsWith('iot:')));
 });
 
 test('the controller Lambda may only publish on drone command topics', () => {

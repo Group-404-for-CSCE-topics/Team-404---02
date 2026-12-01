@@ -46,6 +46,13 @@ test('drones cannot send commands to anyone, including themselves', () => {
   for (const r of resourcesFor('iot:Publish')) assert.ok(!r.endsWith('/cmd'), r);
 });
 
+test('team codes are stored by hash and purged 30 days after they expire', () => {
+  synth().hasResourceProperties('AWS::DynamoDB::GlobalTable', {
+    KeySchema: [{ AttributeName: 'codeHash', KeyType: 'HASH' }],
+    TimeToLiveSpecification: { AttributeName: 'purgeAtEpoch', Enabled: true },
+  });
+});
+
 test('no app user can publish commands over MQTT: only the logged API can', () => {
   const template = synth();
   const roles = template.findResources('AWS::IAM::Role');
@@ -65,6 +72,9 @@ test('identity pool is sign-in only and maps roles from the token', () => {
     RoleMappings: { userPool: { Type: 'Token', AmbiguousRoleResolution: 'AuthenticatedRole' } },
   });
   template.hasResourceProperties('AWS::Cognito::UserPoolGroup', { GroupName: 'pilot', Precedence: 0 });
+  template.hasResourceProperties('AWS::Cognito::UserPoolGroup', { GroupName: 'incident_commander' });
+  template.hasResourceProperties('AWS::Cognito::UserPoolGroup', { GroupName: 'field_commander' });
+  template.resourceCountIs('AWS::Cognito::UserPoolGroup', 4);
   template.hasResourceProperties('AWS::Cognito::UserPool', {
     AdminCreateUserConfig: { AllowAdminCreateUserOnly: false },
     LambdaConfig: { PreSignUp: Match.anyValue(), PostConfirmation: Match.anyValue() },
@@ -75,11 +85,11 @@ test('identity pool is sign-in only and maps roles from the token', () => {
   });
 });
 
-test('sign-up trigger may only add to groups and read the team code', () => {
+test('sign-up trigger may only add to groups, read the legacy code and check/use team codes', () => {
   const policies = synth().findResources('AWS::IAM::Policy');
   const policy = Object.entries(policies).find(([id]) => id.startsWith('SignUpTriggers'))![1] as any;
   const actions = policy.Properties.PolicyDocument.Statement.flatMap((s: any) => [s.Action].flat()).sort();
-  assert.deepEqual(actions, ['cognito-idp:AdminAddUserToGroup', 'ssm:GetParameter']);
+  assert.deepEqual(actions, ['cognito-idp:AdminAddUserToGroup', 'dynamodb:GetItem', 'dynamodb:UpdateItem', 'ssm:GetParameter']);
   assert.match(JSON.stringify(policy), /parameter\/mercydrones\/team-code/);
 });
 
@@ -99,9 +109,10 @@ test('app roles trust only signed-in identities from this identity pool', () => 
   }
 });
 
-test('five on-demand tables (four data + CommandLog) with point-in-time recovery', () => {
+test('nine on-demand tables with point-in-time recovery', () => {
   const template = synth();
-  template.resourceCountIs('AWS::DynamoDB::GlobalTable', 5);
+  // Annotations, IncidentLog, Detections, Devices, Incidents, Missions, TeamCodes, CommandLog, DroneLocks
+  template.resourceCountIs('AWS::DynamoDB::GlobalTable', 9);
   template.allResourcesProperties('AWS::DynamoDB::GlobalTable', {
     BillingMode: 'PAY_PER_REQUEST',
     Replicas: [Match.objectLike({ PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true } })],

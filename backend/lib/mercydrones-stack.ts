@@ -14,6 +14,7 @@ import * as iot from 'aws-cdk-lib/aws-iot';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { Construct } from 'constructs';
 import { DroneControl, LOG_GROUP_NAME } from './drone-control.ts';
+import { INCIDENTS_LOG_GROUP, IncidentsApi } from './incidents-api.ts';
 import { appIotPolicy, appStatements, ArnParts, dronePolicy } from './iot-policies.ts';
 
 /** SSM SecureString holding the team code that makes a new account a pilot. */
@@ -56,19 +57,30 @@ export class MercyDronesStack extends Stack {
 
     // ------------------------------------------------------------ Cognito
 
-    // Anyone with the app can create an account (email code to confirm), but it
-    // can only watch. It becomes a pilot only with the team code (lambda/signup),
-    // or when an admin adds it to the pilot group.
+    // Team codes commanders create in the app. Keyed by the code's SHA-256,
+    // so the table never holds a usable code. Purged 30 days after expiry.
+    const teamCodes = new dynamodb.TableV2(this, 'TeamCodes', {
+      partitionKey: { name: 'codeHash', type: dynamodb.AttributeType.STRING },
+      billing: dynamodb.Billing.onDemand(),
+      timeToLiveAttribute: 'purgeAtEpoch',
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy,
+    });
+
+    // Anyone with the app can create an account (email code to confirm), but
+    // it has no team role, so it sees no incident data. A team code (created by
+    // a commander in the app, lambda/signup) makes it a pilot or responder.
     const signUpTriggers = new lambda.Function(this, 'SignUpTriggers', {
-      description: 'MercyDrones sign-up: checks the team code and makes code holders pilots',
+      description: 'MercyDrones sign-up: checks the team code and adds code holders to its role',
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       memorySize: 128,
       timeout: Duration.seconds(5),
-      code: lambda.Code.fromAsset(fileURLToPath(new URL('../lambda/signup', import.meta.url))),
-      handler: 'handler.handler',
-      environment: { TEAM_CODE_PARAMETER, PILOT_GROUP: 'pilot' },
+      code: lambda.Code.fromAsset(fileURLToPath(new URL('../lambda', import.meta.url))),
+      handler: 'signup/handler.handler',
+      environment: { TEAM_CODE_PARAMETER, PILOT_GROUP: 'pilot', TEAM_CODES_TABLE: teamCodes.tableName },
     });
+    teamCodes.grant(signUpTriggers, 'dynamodb:GetItem', 'dynamodb:UpdateItem');
     signUpTriggers.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['ssm:GetParameter'],
@@ -144,6 +156,22 @@ export class MercyDronesStack extends Stack {
     const pilotRole = roleFor('PilotRole', 'MercyDrones pilot: watch drones (commands go through the drone-control API)');
 
     // Lower precedence wins, so someone in both groups gets the pilot role.
+    // (Precedence only picks the IAM role, which is watch-only for everyone;
+    // what each role may do is in lambda/shared/roles.mjs.)
+    new cognito.CfnUserPoolGroup(this, 'IncidentCommanderGroup', {
+      userPoolId: userPool.userPoolId,
+      groupName: 'incident_commander',
+      precedence: 1,
+      roleArn: pilotRole.roleArn,
+      description: 'Declares and closes incidents, appoints Field Commanders. Assigned with the AWS CLI only.',
+    });
+    new cognito.CfnUserPoolGroup(this, 'FieldCommanderGroup', {
+      userPoolId: userPool.userPoolId,
+      groupName: 'field_commander',
+      precedence: 2,
+      roleArn: pilotRole.roleArn,
+      description: 'Launches missions, manages team codes and pilots, can take over a drone',
+    });
     new cognito.CfnUserPoolGroup(this, 'PilotGroup', {
       userPoolId: userPool.userPoolId,
       groupName: 'pilot',
@@ -186,6 +214,10 @@ export class MercyDronesStack extends Stack {
 
     // recordId: pin#<uuid> | boundary#<uuid> | del#<uuid>
     const annotations = table('Annotations', 'incidentId', 'recordId');
+    // One item per incident, plus incidentId=ACTIVE naming the active one
+    const incidents = table('Incidents', 'incidentId');
+    // missionId: M-<launch time ISO>-<random>, so a query sorts by time
+    const missions = table('Missions', 'incidentId', 'missionId');
     // sk: <createdAt ISO, whole seconds>#<uuid>, so a query sorts by time
     const incidentLog = table('IncidentLog', 'incidentId', 'sk');
     const detections = table('Detections', 'incidentId', 'sk');
@@ -200,6 +232,21 @@ export class MercyDronesStack extends Stack {
       userPool,
       appClient,
       incidentId: props.incidentId ?? 'default',
+      removalPolicy,
+      incidents,
+      incidentLog,
+    });
+
+    // Incident clock, missions, shared map and log, team roles and codes:
+    // more routes on the same API, in their own Lambda (lib/incidents-api.ts).
+    new IncidentsApi(this, 'IncidentsApi', {
+      api: control.api,
+      userPool,
+      incidents,
+      missions,
+      annotations,
+      incidentLog,
+      teamCodes,
       removalPolicy,
     });
 
@@ -246,6 +293,11 @@ export class MercyDronesStack extends Stack {
     out('IncidentLogTable', incidentLog.tableName);
     out('DetectionsTable', detections.tableName);
     out('DevicesTable', devices.tableName);
+    out('IncidentsTable', incidents.tableName);
+    out('MissionsTable', missions.tableName);
+    out('TeamCodesTable', teamCodes.tableName);
+    out('DroneLocksTable', control.droneLocks.tableName);
+    out('IncidentsLogGroup', INCIDENTS_LOG_GROUP);
     out('TeamCodeParameter', TEAM_CODE_PARAMETER);
     out('DroneApiUrl', control.apiUrl);
     out('DroneApiId', control.api.apiId);
