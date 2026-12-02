@@ -4,11 +4,15 @@
 //
 //  What responders add to the incident map by hand: category pins (people,
 //  accelerants, gas leaks, drones, anything else) and boundaries drawn corner
-//  by corner. They're kept on the device for now (a JSON file in Documents),
-//  every change is also handed to a `MapAnnotationSync`, which does nothing
-//  until a real backend is plugged in, and every add or delete is written to
-//  Alerts & log (IncidentLog.swift). Copies from different teams are merged
-//  by ID, so nobody's pins overwrite anyone else's.
+//  by corner. Each incident has its own copy on the device (a JSON file in
+//  Documents) that is shared with every responder through AWS
+//  (CloudAnnotationSync in IncidentSession.swift); every add or delete is
+//  also written to Alerts & log (IncidentLog.swift). Copies from different
+//  phones are merged by ID, so nobody's pins overwrite anyone else's.
+//
+//  A pin records when the responder tapped the map (AWS-corrected time of
+//  day) and that moment's T+ on the incident clock, for the incident report.
+//  Pins dropped before an incident is declared are carried into it.
 //
 //  Drawing them on the map and handling taps lives in IncidentMap.swift; this
 //  file has the data, the pin logos, and the sheets used to add and edit them.
@@ -87,9 +91,19 @@ struct HazardPin: Identifiable, Codable, Equatable {
     /// Other pin is (required), or which drone a Drone pin is (optional).
     var note = ""
     var coordinate: GeoPoint
+    /// When the responder tapped the map (AWS-corrected, whole seconds).
     var createdAt = Date.syncStamp
+    /// The incident it was placed in, and its T+ then. Nil for pins placed with no incident.
+    var incidentId: String? = nil
+    var elapsedSeconds: Int? = nil
 
     var selectionID: String { "pin-\(id.uuidString)" }
+
+    /// "placed 2:32:07 PM · T+00:18:42"
+    var placedText: String {
+        let time = createdAt.formatted(date: .omitted, time: .standard)
+        return elapsedSeconds.map { "placed \(time) · \(IncidentClock.format($0))" } ?? "placed \(time)"
+    }
 
     /// "Downed power line" for an Other pin, "Drone · MD-01" for a named drone.
     var title: String {
@@ -101,13 +115,12 @@ struct HazardPin: Identifiable, Codable, Equatable {
     }
 
     var marker: IncidentMarker {
-        let coords = String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
-        let time = createdAt.formatted(date: .omitted, time: .shortened)
+        let coords = String(format: "%.5f, %.5f", coordinate.latitude, coordinate.longitude)
         return IncidentMarker(id: selectionID,
                               kind: .hazard(category),
                               coordinate: coordinate,
                               title: title,
-                              detail: "\(category == .other ? "Other · " : "")pinned \(time) · \(coords)",
+                              detail: "\(category == .other ? "Other · " : "")\(placedText) · \(coords)",
                               shortName: note.isEmpty ? category.shortName : Self.clipped(note))
     }
 
@@ -175,6 +188,11 @@ extension MapAnnotationSnapshot {
         boundaries = try container.decodeIfPresent([IncidentBoundary].self, forKey: .boundaries) ?? []
         deletions = try container.decodeIfPresent([Deletion].self, forKey: .deletions) ?? []
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+    }
+
+    /// Same pins, boundaries and deletions, whenever each copy last changed.
+    func hasSameContent(as other: MapAnnotationSnapshot) -> Bool {
+        pins == other.pins && boundaries == other.boundaries && deletions == other.deletions
     }
 
     /// Combines two copies of the map so nobody's work is lost. Pins and
@@ -252,13 +270,17 @@ struct LocalOnlySync: MapAnnotationSync {
 
 final class MapAnnotationStore: ObservableObject {
     @Published private(set) var snapshot: MapAnnotationSnapshot
+    /// The incident this copy belongs to; nil before any incident is declared.
+    @Published private(set) var incidentId: String?
 
     var pins: [HazardPin] { snapshot.pins }
     var boundaries: [IncidentBoundary] { snapshot.boundaries }
     var markers: [IncidentMarker] { pins.map(\.marker) }
 
-    private let fileURL: URL?
-    private let sync: MapAnnotationSync
+    /// The no-incident file; each incident's file sits next to it.
+    private let baseURL: URL?
+    private var fileURL: URL?
+    private var sync: MapAnnotationSync
     /// Receives an entry for every pin or boundary added or deleted here.
     private let log: IncidentLog?
 
@@ -266,34 +288,71 @@ final class MapAnnotationStore: ObservableObject {
     init(fileURL: URL? = URL.documentsDirectory.appending(path: "map-annotations.json"),
          sync: MapAnnotationSync = LocalOnlySync(),
          log: IncidentLog? = nil) {
+        self.baseURL = fileURL
         self.fileURL = fileURL
         self.sync = sync
         self.log = log
         snapshot = Self.load(from: fileURL) ?? MapAnnotationSnapshot()
     }
 
+    private func file(for incidentId: String?) -> URL? {
+        guard let incidentId, let baseURL else { return baseURL }
+        let safe = incidentId.filter { $0.isLetter || $0.isNumber || $0 == "-" }
+        return baseURL.deletingLastPathComponent().appending(path: "map-annotations-\(safe).json")
+    }
+
+    /// Moves to an incident's own copy of the map and its sync. Pins and
+    /// boundaries added before any incident was declared are carried into it,
+    /// with their T+ (negative: before the start).
+    func switchTo(incidentId: String?, startedAt: Date?, sync: MapAnnotationSync) {
+        self.sync = sync
+        guard incidentId != self.incidentId else { return }
+        let carried = self.incidentId == nil ? snapshot : nil
+        self.incidentId = incidentId
+        fileURL = file(for: incidentId)
+        snapshot = Self.load(from: fileURL) ?? MapAnnotationSnapshot()
+
+        if let carried, let incidentId, !(carried.pins.isEmpty && carried.boundaries.isEmpty && carried.deletions.isEmpty) {
+            var moved = carried
+            moved.pins = carried.pins.map { pin in
+                var pin = pin
+                if pin.incidentId == nil {
+                    pin.incidentId = incidentId
+                    pin.elapsedSeconds = startedAt.map { Int(pin.createdAt.timeIntervalSince($0).rounded(.down)) }
+                }
+                return pin
+            }
+            change { $0 = MapAnnotationSnapshot.merged($0, moved) }
+            // The pre-incident copy now lives in the incident.
+            if let baseURL { try? Self.encoder.encode(MapAnnotationSnapshot()).write(to: baseURL, options: .atomic) }
+        }
+    }
+
     @discardableResult
-    func addPin(_ category: PinCategory, note: String = "", at coordinate: GeoPoint) -> HazardPin {
-        let pin = HazardPin(category: category, note: note, coordinate: coordinate)
+    func addPin(_ category: PinCategory, note: String = "", at coordinate: GeoPoint,
+                stamp: IncidentStamp = .local()) -> HazardPin {
+        let pin = HazardPin(category: category, note: note, coordinate: coordinate, createdAt: stamp.date,
+                            incidentId: stamp.incidentId, elapsedSeconds: stamp.elapsedSeconds)
         change { $0.pins.append(pin) }
         log?.record(.pinPlaced(pin))
         return pin
     }
 
-    func removePin(_ id: UUID) {
+    func removePin(_ id: UUID, stamp: IncidentStamp = .local()) {
         guard let pin = pins.first(where: { $0.id == id }) else { return }
         change { snapshot in
             snapshot.pins.removeAll { $0.id == id }
-            snapshot.deletions.append(.init(id: id, deletedAt: .syncStamp))
+            snapshot.deletions.append(.init(id: id, deletedAt: stamp.date))
         }
-        log?.record(.pinRemoved(pin))
+        log?.record(.pinRemoved(pin, stamp: stamp))
     }
 
     @discardableResult
-    func addBoundary(name: String, corners: [GeoPoint], colorHex: UInt32) -> IncidentBoundary {
-        let boundary = IncidentBoundary(name: name, points: corners, colorHex: colorHex)
+    func addBoundary(name: String, corners: [GeoPoint], colorHex: UInt32,
+                     stamp: IncidentStamp = .local()) -> IncidentBoundary {
+        let boundary = IncidentBoundary(name: name, points: corners, colorHex: colorHex, createdAt: stamp.date)
         change { $0.boundaries.append(boundary) }
-        log?.record(.boundaryDrawn(boundary))
+        log?.record(.boundaryDrawn(boundary, stamp: stamp))
         return boundary
     }
 
@@ -306,13 +365,13 @@ final class MapAnnotationStore: ObservableObject {
         }
     }
 
-    func removeBoundary(_ id: UUID) {
+    func removeBoundary(_ id: UUID, stamp: IncidentStamp = .local()) {
         guard let boundary = boundaries.first(where: { $0.id == id }) else { return }
         change { snapshot in
             snapshot.boundaries.removeAll { $0.id == id }
-            snapshot.deletions.append(.init(id: id, deletedAt: .syncStamp))
+            snapshot.deletions.append(.init(id: id, deletedAt: stamp.date))
         }
-        log?.record(.boundaryRemoved(boundary))
+        log?.record(.boundaryRemoved(boundary, stamp: stamp))
     }
 
     /// Merges in every team's pins and boundaries, then sends the result back
@@ -320,13 +379,15 @@ final class MapAnnotationStore: ObservableObject {
     /// failed while offline).
     @MainActor
     func refresh() async {
-        guard let remote = try? await sync.pull() else { return }
+        let pulledFor = incidentId
+        guard let remote = try? await sync.pull(), pulledFor == incidentId else { return }
         let merged = MapAnnotationSnapshot.merged(snapshot, remote)
         if merged != snapshot {
             snapshot = merged
             save()
         }
-        if merged != remote {
+        // Compare content only: the backend's copy has no `updatedAt`.
+        if !merged.hasSameContent(as: remote) {
             try? await sync.push(merged)
         }
     }
@@ -337,6 +398,8 @@ final class MapAnnotationStore: ObservableObject {
         next.updatedAt = .syncStamp
         snapshot = next
         save()
+        // A failed push (offline) is retried by the next refresh, which pushes
+        // whatever the backend is missing.
         Task { [sync, next] in try? await sync.push(next) }
     }
 
@@ -355,7 +418,7 @@ final class MapAnnotationStore: ObservableObject {
     }
 
     // ISO 8601 dates so the file reads the same on Android and a server.
-    private static let encoder: JSONEncoder = {
+    fileprivate static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -457,6 +520,8 @@ struct HazardBadge: View {
 /// Shown after tapping the map in pin mode: pick what's there.
 struct NewPinSheet: View {
     let coordinate: GeoPoint
+    /// When the map was tapped, e.g. "Marked 2:32:07 PM · T+00:18:42".
+    var placedText: String? = nil
     let onSave: (PinCategory, String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var category: PinCategory?
@@ -475,9 +540,14 @@ struct NewPinSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Drop a pin").font(.title2.weight(.bold)).foregroundColor(Theme.textPrimary)
-                    Text(String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude))
+                    Text(String(format: "%.5f, %.5f", coordinate.latitude, coordinate.longitude))
                         .font(.subheadline.monospaced())
                         .foregroundColor(Theme.textSecondary)
+                    if let placedText {
+                        Label(placedText, systemImage: "clock")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundColor(Theme.textPrimary)
+                    }
                 }
 
                 Card(padding: 4) {

@@ -27,15 +27,20 @@ export interface DroneControlProps {
   appClient: cognito.IUserPoolClient;
   incidentId: string;
   removalPolicy: RemovalPolicy;
+  /** Declared incidents, read to tag each command with the incident it was sent under. */
+  incidents: dynamodb.ITableV2;
+  /** Alerts & log, where takeovers are recorded. */
+  incidentLog: dynamodb.ITableV2;
 }
 
 export const LOG_GROUP_NAME = '/mercydrones/drone-control';
-export const PILOT_GROUP = 'pilot';
 
 export class DroneControl extends Construct {
   readonly api: apigw.HttpApi;
   readonly apiUrl: string;
   readonly commandLog: dynamodb.TableV2;
+  /** Emergency takeovers: which commander holds which drone. */
+  readonly droneLocks: dynamodb.TableV2;
   readonly handler: lambda.Function;
   readonly dashboard: cloudwatch.Dashboard;
 
@@ -55,6 +60,13 @@ export class DroneControl extends Construct {
       removalPolicy: props.removalPolicy,
     });
 
+    this.droneLocks = new dynamodb.TableV2(this, 'DroneLocks', {
+      partitionKey: { name: 'droneId', type: dynamodb.AttributeType.STRING },
+      billing: dynamodb.Billing.onDemand(),
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: props.removalPolicy,
+    });
+
     const logGroup = new logs.LogGroup(this, 'Logs', {
       logGroupName: LOG_GROUP_NAME,
       retention: logs.RetentionDays.ONE_MONTH,
@@ -67,17 +79,28 @@ export class DroneControl extends Construct {
       architecture: lambda.Architecture.ARM_64,
       memorySize: 256,
       timeout: Duration.seconds(10),
-      code: lambda.Code.fromAsset(fileURLToPath(new URL('../lambda/drone-control', import.meta.url))),
-      handler: 'handler.handler',
+      // lambda/ as a whole, so the handler can import ../shared (roles, live groups).
+      code: lambda.Code.fromAsset(fileURLToPath(new URL('../lambda', import.meta.url))),
+      handler: 'drone-control/handler.handler',
       logGroup,
       environment: {
         COMMAND_LOG_TABLE: this.commandLog.tableName,
         INCIDENT_ID: props.incidentId,
-        PILOT_GROUP,
         KEEP_DAYS: '30',
+        USER_POOL_ID: props.userPool.userPoolId,
+        LOCKS_TABLE: this.droneLocks.tableName,
+        INCIDENTS_TABLE: props.incidents.tableName,
+        LOG_TABLE: props.incidentLog.tableName,
       },
     });
     this.commandLog.grantReadWriteData(this.handler);
+    this.droneLocks.grantReadWriteData(this.handler);
+    props.incidents.grantReadData(this.handler);
+    props.incidentLog.grantWriteData(this.handler);
+    // Live role checks: a revoked pilot is refused within 30 s, not when their token expires.
+    this.handler.addToRolePolicy(
+      new iam.PolicyStatement({ actions: ['cognito-idp:AdminListGroupsForUser'], resources: [props.userPool.userPoolArn] }),
+    );
     this.handler.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['iot:Publish'],
@@ -108,11 +131,12 @@ export class DroneControl extends Construct {
       createDefaultStage: false,
       defaultAuthorizer: authorizer,
     });
-    // A held stick sends ~4 requests/s per pilot. This caps a runaway client's bill.
+    // A held stick sends ~4 requests/s per pilot, and each responder's phone
+    // polls the incident about every 10 s. This caps a runaway client's bill.
     const stage = this.api.addStage('DefaultStage', {
       stageName: '$default',
       autoDeploy: true,
-      throttle: { rateLimit: 25, burstLimit: 50 },
+      throttle: { rateLimit: 50, burstLimit: 100 },
     });
     this.apiUrl = stage.url;
 
@@ -122,6 +146,8 @@ export class DroneControl extends Construct {
     route(apigw.HttpMethod.GET, '/drones');
     route(apigw.HttpMethod.GET, '/drones/{droneId}/commands');
     route(apigw.HttpMethod.POST, '/drones/{droneId}/commands');
+    route(apigw.HttpMethod.POST, '/drones/{droneId}/takeover');
+    route(apigw.HttpMethod.DELETE, '/drones/{droneId}/takeover');
 
     // ------------------------------------------------------------ acks
 

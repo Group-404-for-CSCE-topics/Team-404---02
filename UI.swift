@@ -10,6 +10,11 @@
 //  and the drone controller (DroneControllerView.swift, Fleet → Drone
 //  controller), which flies a drone through AWS.
 //
+//  Incidents, missions, roles and team codes are shared through AWS:
+//  CloudAccount.swift (sign-in and live role), IncidentSession.swift (the
+//  incident clock, missions, and syncing pins and the log), IncidentViews.swift,
+//  MissionSetup.swift and TeamManagement.swift.
+//
 //  Requires iOS 18+. The map uses the Google Maps SDK (see IncidentMap.swift
 //  and the README for the API key setup).
 //
@@ -20,21 +25,32 @@ import SwiftUI
 
 @main
 struct MercyDronesApp: App {
-    // Cloud hook-up: each store takes a backend that does nothing by default.
-    //   PrototypeStore(feed:)       live drones          FleetFeed.swift
-    //   IncidentLog(sync:)          Alerts & log         IncidentLog.swift
-    //   MapAnnotationStore(sync:)   pins and boundaries  MapAnnotations.swift
+    // Cloud hook-up:
+    //   CloudAccount                sign-in and live role      CloudAccount.swift
+    //   IncidentStore               incident, clock, missions  IncidentSession.swift
+    //   IncidentLog / MapAnnotationStore follow the incident and sync through
+    //   AWS while signed in with a team role (IncidentStore.connect)
+    //   PrototypeStore(feed:)       live drones                FleetFeed.swift
     @StateObject private var store = PrototypeStore()
     @StateObject private var log: IncidentLog
     @StateObject private var annotations: MapAnnotationStore
+    @StateObject private var location = LocationService()
+    @StateObject private var account: CloudAccount
+    @StateObject private var incidents: IncidentStore
     @AppStorage("appearance") private var appearance: Appearance = .system
 
     init() {
         GoogleMapsConfig.configure()
         // Pins and boundaries write their adds and deletes to the log.
         let log = IncidentLog()
+        let annotations = MapAnnotationStore(log: log)
+        let account = CloudAccount()
+        let incidents = IncidentStore(account: account)
+        incidents.connect(annotations: annotations, log: log)
         _log = StateObject(wrappedValue: log)
-        _annotations = StateObject(wrappedValue: MapAnnotationStore(log: log))
+        _annotations = StateObject(wrappedValue: annotations)
+        _account = StateObject(wrappedValue: account)
+        _incidents = StateObject(wrappedValue: incidents)
     }
 
     var body: some Scene {
@@ -43,8 +59,12 @@ struct MercyDronesApp: App {
                 .environmentObject(store)
                 .environmentObject(log)
                 .environmentObject(annotations)
+                .environmentObject(location)
+                .environmentObject(account)
+                .environmentObject(incidents)
                 .preferredColorScheme(appearance.colorScheme)
                 .tint(Theme.blue)
+                .task { location.start() }
         }
     }
 }
@@ -194,6 +214,8 @@ final class PrototypeStore: ObservableObject {
 
 struct RootTabView: View {
     @EnvironmentObject private var store: PrototypeStore
+    @EnvironmentObject private var account: CloudAccount
+    @EnvironmentObject private var incidents: IncidentStore
 
     var body: some View {
         TabView(selection: $store.selectedTab) {
@@ -222,6 +244,15 @@ struct RootTabView: View {
                 .environmentObject(store)
         }
         .task { await store.followFleet() }
+        .task {
+            await account.refreshProfile()
+            await incidents.follow()
+        }
+        // Signing in, out, or getting a role changes what's shared.
+        .onChange(of: account.profile) { _, _ in
+            incidents.reconnect()
+            Task { await incidents.refresh() }
+        }
     }
 }
 
@@ -504,6 +535,7 @@ struct MapPlaceholder<Overlay: View>: View {
 
 struct FleetView: View {
     @EnvironmentObject private var store: PrototypeStore
+    @EnvironmentObject private var account: CloudAccount
     @State private var search = ""
 
     private var countText: String {
@@ -556,14 +588,26 @@ struct FleetView: View {
         } bottom: {
             BottomActionBar {
                 NavigationLink {
-                    DroneControllerView()
+                    DroneControllerView(account: account)
                 } label: {
                     ActionLabel(title: "Drone controller", icon: "gamecontroller", style: .secondary)
                 }
-                NavigationLink {
-                    MissionSetupView()
-                } label: {
-                    ActionLabel(title: "Start new mission", icon: "plus")
+                if account.can(.launchMission) {
+                    NavigationLink {
+                        MissionSetupView()
+                    } label: {
+                        ActionLabel(title: "Start new mission", icon: "plus")
+                    }
+                } else {
+                    VStack(spacing: 4) {
+                        ActionLabel(title: "Start new mission", icon: "lock.fill")
+                            .opacity(0.45)
+                        Text("Incident Commander or Field Commander only")
+                            .font(.caption2)
+                            .foregroundColor(Theme.textSecondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Start new mission, commanders only")
                 }
             }
         }
@@ -620,115 +664,7 @@ struct DroneCard: View {
     }
 }
 
-// MARK: - 02 Mission setup
-
-enum IncidentType: String, CaseIterable, Identifiable {
-    case wildfire = "Wildfire"
-    case earthquake = "Earthquake"
-    case flood = "Flood"
-    case other = "Other"
-    var id: Self { self }
-
-    var icon: String {
-        switch self {
-        case .wildfire:   return "flame"
-        case .earthquake: return "waveform.path.ecg"
-        case .flood:      return "drop"
-        case .other:      return "questionmark.circle"
-        }
-    }
-}
-
-struct MissionSetupView: View {
-    @EnvironmentObject private var store: PrototypeStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var incident: IncidentType?
-    @State private var areaDrawn = false
-    @State private var assigned: Set<String> = []
-
-    private var completedSteps: Int {
-        if incident == nil { return 0 }
-        if !areaDrawn { return 1 }
-        return assigned.isEmpty ? 2 : 3
-    }
-
-    var body: some View {
-        ScreenScaffold(title: "New mission", subtitle: "step \(min(completedSteps + 1, 3)) of 3") {
-            StepIndicator(steps: ["Type", "Area", "Crew"], completed: completedSteps)
-
-            SectionHeader(title: "Incident type")
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                ForEach(IncidentType.allCases) { type in
-                    let selected = incident == type
-                    Button { incident = type } label: {
-                        VStack(spacing: 8) {
-                            Image(systemName: type.icon).font(.title2)
-                            Text(type.rawValue).font(.subheadline.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 84)
-                        .foregroundColor(selected ? .white : Theme.textPrimary)
-                        .background(selected ? Theme.blue : Theme.surface)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(selected ? Theme.blue : Theme.border, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            SectionHeader(title: "Search area")
-            Button { areaDrawn.toggle() } label: {
-                MapPlaceholder(height: 170) {
-                    if areaDrawn {
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Theme.green, style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
-                            .background(Theme.green.opacity(0.12))
-                            .padding(30)
-                        Text("ZONE A · 2.4 mi²")
-                            .font(.caption.weight(.bold))
-                            .foregroundColor(Theme.green)
-                    } else {
-                        VStack(spacing: 6) {
-                            Image(systemName: "hand.draw").font(.title)
-                            Text("Tap to draw area on map").font(.subheadline)
-                        }
-                        .foregroundColor(Theme.textSecondary)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-
-            SectionHeader(title: "Assign drones")
-            Card(padding: 10) {
-                if store.drones.isEmpty {
-                    Text("No drones connected yet.")
-                        .font(.subheadline)
-                        .foregroundColor(Theme.textSecondary)
-                        .padding(6)
-                }
-                ForEach(store.drones) { drone in
-                    SelectableRow(title: drone.name,
-                                  detail: "\(drone.id) · batt \(drone.battery)%",
-                                  isOn: assigned.contains(drone.id)) {
-                        if assigned.contains(drone.id) { assigned.remove(drone.id) } else { assigned.insert(drone.id) }
-                    }
-                }
-            }
-        } bottom: {
-            BottomActionBar {
-                Button {
-                    dismiss()
-                    store.selectedTab = .map
-                } label: {
-                    ActionLabel(title: "Launch mission", icon: "paperplane.fill", style: .green)
-                }
-                .disabled(completedSteps < 3)
-                .opacity(completedSteps < 3 ? 0.45 : 1)
-            }
-        }
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
+// MARK: - 02 Mission setup (MissionSetup.swift)
 
 struct StepIndicator: View {
     let steps: [String]
@@ -754,6 +690,9 @@ struct StepIndicator: View {
                     }
                     Text(step.uppercased())
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .fixedSize()
                         .foregroundColor(done || current ? Theme.textPrimary : Theme.textSecondary)
                 }
                 if index < steps.count - 1 {
@@ -778,18 +717,23 @@ enum MapMode: String, CaseIterable, Identifiable {
 
 struct LiveMapView: View {
     @EnvironmentObject private var store: PrototypeStore
+    @EnvironmentObject private var incidents: IncidentStore
     @State private var mode: MapMode = .overview
 
     private var subtitle: String {
         switch mode {
-        case .overview: return "wildfire · elapsed 00:18:42"
+        case .overview:
+            guard let incident = incidents.current else { return "no incident declared" }
+            return "\(incident.incidentType.title.lowercased()) · \(incident.incidentId)"
         case .fire:     return "thermal overlay + spread prediction"
         case .victims:  return "onboard camera · \(store.name(at: 0))"
         }
     }
 
     var body: some View {
-        ScreenScaffold(title: "Zone A · live", subtitle: subtitle) {
+        ScreenScaffold(title: incidents.current?.name ?? "Live map", subtitle: subtitle) {
+            IncidentStatusCard()
+
             Picker("View", selection: $mode) {
                 ForEach(MapMode.allCases) { Text($0.rawValue).tag($0) }
             }
@@ -824,26 +768,28 @@ struct LiveMapView: View {
 
 struct OverviewContent: View {
     @EnvironmentObject private var annotations: MapAnnotationStore
+    @EnvironmentObject private var incidents: IncidentStore
 
     /// Total ground inside the boundaries drawn on the map.
     private var areaText: String {
-        let squareMeters = annotations.boundaries.reduce(0) { $0 + IncidentSite.area(of: $1.points) }
-        guard squareMeters > 0 else { return "—" }
-        let squareMiles = squareMeters / 2_589_988
-        return squareMiles >= 0.1
-            ? String(format: "%.1f mi²", squareMiles)
-            : String(format: "%.1f ac", squareMeters / 4_046.86)
+        MapGeometry.areaText(squareMeters: annotations.boundaries.reduce(0) { $0 + MapGeometry.area(of: $1.points) })
     }
 
     var body: some View {
         IncidentMapCard()
         MapLegend()
 
-        HStack(spacing: 10) {
-            StatTile(label: "Wind", value: "14 mph NE", icon: "wind")
-            StatTile(label: "Area", value: areaText, icon: "square.dashed")
-            StatTile(label: "Elapsed", value: "00:18:42", icon: "clock")
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 10) {
+                StatTile(label: "Wind", value: "14 mph NE", icon: "wind")
+                StatTile(label: "Area", value: areaText, icon: "square.dashed")
+                StatTile(label: "Elapsed",
+                         value: incidents.elapsed(atDeviceTime: context.date).map(IncidentClock.short) ?? "—",
+                         icon: "clock")
+            }
         }
+
+        MissionsSection()
     }
 }
 
@@ -954,7 +900,7 @@ struct VictimContent: View {
     @EnvironmentObject private var store: PrototypeStore
     @State private var marked: Set<Int> = []
 
-    private let detections = Detection.zoneA
+    private let detections = Detection.samples
 
     var body: some View {
         GeometryReader { geo in
@@ -978,7 +924,7 @@ struct VictimContent: View {
                 .foregroundColor(.white)
                 .padding(8)
 
-                Text("IR · 34.05°N 118.24°W")
+                Text("IR · sample feed")
                     .font(.caption2.monospaced())
                     .foregroundColor(.white.opacity(0.8))
                     .position(x: w - 82, y: h - 14)
@@ -999,7 +945,7 @@ struct VictimContent: View {
                         .clipShape(Circle())
                     VStack(alignment: .leading, spacing: 3) {
                         Text(d.title).font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
-                        Text(d.coords).font(.caption.monospaced()).foregroundColor(Theme.textSecondary)
+                        Text("Sample · no camera feed yet").font(.caption).foregroundColor(Theme.textSecondary)
                     }
                     Spacer()
                     ConfidenceBadge(value: d.confidence)
@@ -1078,7 +1024,7 @@ struct AidDeliveryView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Target: Victim 01").font(.headline).foregroundColor(Theme.textPrimary)
-                        Text("34.0501, -118.2402 · carrier \(store.name(at: 0)) · 240 m away")
+                        Text("Sample target · carrier \(store.name(at: 0))")
                             .font(.caption)
                             .foregroundColor(Theme.textSecondary)
                     }
@@ -1123,16 +1069,21 @@ struct AidDeliveryView: View {
     }
 }
 
-/// Visual-only hold-to-confirm. Fills while pressed; nothing is actually released.
+/// Hold-to-confirm for actions that must not happen by accident. Fills while
+/// pressed; `onConfirm` runs once it's held for `duration`. Without one it's
+/// visual only (the payload release prototype).
 struct HoldToConfirmButton: View {
     let title: String
     var duration: Double = 1.5
+    var color: Color = Theme.green
+    var confirmedTitle = "Released (prototype only)"
+    var onConfirm: (() -> Void)? = nil
     @State private var progress: CGFloat = 0
     @State private var confirmed = false
 
     var body: some View {
         ZStack(alignment: .leading) {
-            Theme.green
+            color
             GeometryReader { geo in
                 Rectangle()
                     .fill(Color.white.opacity(0.28))
@@ -1140,7 +1091,7 @@ struct HoldToConfirmButton: View {
             }
             HStack(spacing: 8) {
                 Image(systemName: confirmed ? "checkmark.circle.fill" : "hand.tap.fill")
-                Text(confirmed ? "Released (prototype only)" : title)
+                Text(confirmed ? confirmedTitle : title)
             }
             .font(.headline)
             .foregroundColor(.white)
@@ -1156,6 +1107,8 @@ struct HoldToConfirmButton: View {
             }
         }, perform: {
             confirmed = true
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            onConfirm?()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 confirmed = false
                 withAnimation(.easeOut(duration: 0.2)) { progress = 0 }
@@ -1176,13 +1129,15 @@ enum AlertFilter: String, CaseIterable, Identifiable {
 
 struct AlertsView: View {
     @EnvironmentObject private var log: IncidentLog
+    @EnvironmentObject private var incidents: IncidentStore
     @State private var filter: AlertFilter = .all
 
     private var filtered: [LogEntry] {
+        let entries = log.currentEntries
         switch filter {
-        case .all:    return log.entries
-        case .urgent: return log.entries.filter(\.urgent)
-        case .mine:   return log.entries.filter(\.isMine)
+        case .all:    return entries
+        case .urgent: return entries.filter(\.urgent)
+        case .mine:   return entries.filter(\.isMine)
         }
     }
 
@@ -1194,8 +1149,13 @@ struct AlertsView: View {
         }
     }
 
+    private var subtitle: String {
+        guard let incident = incidents.current else { return "no incident declared · this phone only" }
+        return "\(incident.name) · \(incident.incidentId)\(incident.isActive ? "" : " · closed")"
+    }
+
     var body: some View {
-        ScreenScaffold(title: "Alerts & log", subtitle: "incident 2043") {
+        ScreenScaffold(title: "Alerts & log", subtitle: subtitle) {
             Picker("Filter", selection: $filter) {
                 ForEach(AlertFilter.allCases) { Text($0.rawValue).tag($0) }
             }
@@ -1204,7 +1164,7 @@ struct AlertsView: View {
             if filtered.isEmpty {
                 EmptyStateCard(icon: "bell",
                                title: emptyTitle,
-                               message: "Pins and boundaries added on the map are logged here as they happen.")
+                               message: "Pins, boundaries, missions, role changes and drone takeovers are logged here with their time and T+ as they happen.")
             } else {
                 Card(padding: 4) {
                     ForEach(Array(filtered.enumerated()), id: \.element.id) { index, entry in
@@ -1228,10 +1188,17 @@ struct AlertsView: View {
 struct LogEntryRow: View {
     let entry: LogEntry
 
-    /// Time only for today's entries; older ones get the date too.
+    /// Time to the second for today's entries; older ones get the date too.
     private var timeText: String {
         let today = Calendar.current.isDateInToday(entry.createdAt)
-        return entry.createdAt.formatted(date: today ? .omitted : .abbreviated, time: .shortened)
+        return entry.createdAt.formatted(date: today ? .omitted : .abbreviated, time: .standard)
+    }
+
+    /// Who did it, unless the detail already names them ("by ic@…", written by AWS).
+    private var who: String? {
+        if entry.isMine { return "you" }
+        guard let author = entry.author else { return "other team" }
+        return entry.detail.contains(author) ? nil : author
     }
 
     var body: some View {
@@ -1244,7 +1211,14 @@ struct LogEntryRow: View {
                         .foregroundColor(Theme.textPrimary)
                     if entry.urgent { StatusPill(text: "Urgent", color: Theme.danger) }
                 }
-                Text("\(timeText) · \(entry.isMine ? "you" : "other team") · \(entry.detail)")
+                if let elapsed = entry.elapsedSeconds {
+                    Text("\(IncidentClock.format(elapsed)) · \(timeText)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundColor(Theme.textPrimary)
+                }
+                Text([entry.elapsedSeconds == nil ? timeText : nil, who, entry.detail.isEmpty ? nil : entry.detail]
+                        .compactMap { $0 }
+                        .joined(separator: " · "))
                     .font(.caption)
                     .foregroundColor(Theme.textSecondary)
             }
@@ -1266,6 +1240,16 @@ struct LogEntryRow: View {
             symbol("hexagon.fill", color: entry.colorHex.map { Color(hex: $0) } ?? Theme.green)
         case .pinRemoved, .boundaryRemoved:
             symbol("trash", color: Theme.textSecondary)
+        case .incidentDeclared:  symbol("flag.fill", color: Theme.danger)
+        case .incidentClosed:    symbol("flag.checkered", color: Theme.textSecondary)
+        case .missionLaunched:   symbol("paperplane.fill", color: entry.colorHex.map { Color(hex: $0) } ?? Theme.green)
+        case .missionEnded:      symbol("stop.circle", color: Theme.textSecondary)
+        case .roleChanged:       symbol("person.badge.key.fill", color: Theme.blue)
+        case .codeCreated:       symbol("key.fill", color: Theme.blue)
+        case .codeRevoked:       symbol("xmark.seal", color: Theme.textSecondary)
+        case .droneTakeover:     symbol("exclamationmark.shield.fill", color: Theme.danger)
+        case .droneReleased:     symbol("lock.open.fill", color: Theme.blue)
+        case .unknown:           symbol("info.circle", color: Theme.textSecondary)
         }
     }
 
@@ -1278,89 +1262,7 @@ struct LogEntryRow: View {
     }
 }
 
-// MARK: - 07 Team & roles
-
-struct CrewMember: Identifiable {
-    let id = UUID()
-    let name: String
-    let role: String
-    let access: String
-    let color: Color
-}
-
-struct TeamView: View {
-    @EnvironmentObject private var store: PrototypeStore
-    @AppStorage("appearance") private var appearance: Appearance = .system
-
-    private let crew = [
-        CrewMember(name: "C. Reardon", role: "Incident commander", access: "full control", color: Theme.blue),
-        CrewMember(name: "J. Harper", role: "Pilot", access: "flight + payload", color: Theme.green),
-        CrewMember(name: "Station 12 crew (6)", role: "Viewer", access: "map + alerts only", color: Theme.textSecondary)
-    ]
-
-    var body: some View {
-        ScreenScaffold(title: "Team & roles", subtitle: "station 12") {
-            SectionHeader(title: "Crew on this incident")
-            Card(padding: 4) {
-                ForEach(Array(crew.enumerated()), id: \.element.id) { index, member in
-                    HStack(spacing: 12) {
-                        Text(String(member.name.prefix(1)))
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .frame(width: 38, height: 38)
-                            .background(member.color)
-                            .clipShape(Circle())
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(member.name).font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
-                            Text("\(member.role) · \(member.access)").font(.caption).foregroundColor(Theme.textSecondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.caption).foregroundColor(Theme.textSecondary)
-                    }
-                    .padding(10)
-                    if index < crew.count - 1 { Divider().padding(.leading, 60) }
-                }
-            }
-
-            SectionHeader(title: "Drone names")
-            Card(padding: 4) {
-                if store.drones.isEmpty {
-                    Text("No drones connected yet.")
-                        .font(.subheadline)
-                        .foregroundColor(Theme.textSecondary)
-                        .padding(12)
-                }
-                ForEach(store.drones) { drone in
-                    Button { store.renaming = drone } label: {
-                        HStack {
-                            Image(systemName: "airplane").foregroundColor(Theme.blue)
-                            Text(drone.name).font(.subheadline.weight(.semibold)).foregroundColor(Theme.textPrimary)
-                            Text(drone.id).font(.caption.monospaced()).foregroundColor(Theme.textSecondary)
-                            Spacer()
-                            Text("Edit").font(.subheadline).foregroundColor(Theme.blue)
-                        }
-                        .padding(12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            Text("Callsigns are spoken over radio, so keep them short.")
-                .font(.caption)
-                .foregroundColor(Theme.textSecondary)
-
-            SectionHeader(title: "Appearance")
-            Picker("Appearance", selection: $appearance) {
-                ForEach(Appearance.allCases) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-        } bottom: {
-            BottomActionBar {
-                Button {} label: { ActionLabel(title: "Invite responder", icon: "person.badge.plus") }
-            }
-        }
-    }
-}
+// MARK: - 07 Team & roles (TeamManagement.swift)
 
 // MARK: - Rename drone sheet
 
@@ -1421,6 +1323,8 @@ struct RenameDroneSheet: View {
 // MARK: - Previews
 
 struct MercyDrones_Previews: PreviewProvider {
+    @MainActor static let account = CloudAccount()
+
     static var previews: some View {
         Group {
             RootTabView()
@@ -1433,6 +1337,9 @@ struct MercyDrones_Previews: PreviewProvider {
         .environmentObject(PrototypeStore())
         .environmentObject(IncidentLog(fileURL: nil))
         .environmentObject(MapAnnotationStore(fileURL: nil))
+        .environmentObject(LocationService())
+        .environmentObject(account)
+        .environmentObject(IncidentStore(account: account, fileURL: nil))
         .tint(Theme.blue)
     }
 }

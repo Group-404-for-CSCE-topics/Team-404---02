@@ -3,9 +3,12 @@
 How the drones and the iOS app find each other and exchange position, video,
 fire/person detections, map pins, the incident log, and commands.
 
-Status: **Phase 1 and the drone controller (step 8) built, not yet deployed** (see [backend/README.md](../backend/README.md)
-and `drone/sim.py`). Region: **us-west-2** (closest to the default incident site
-in LA). Everything lives in one region and one CDK app.
+Status: **Phase 1, the drone controller (step 8), and incidents and roles
+built** (incident clock, missions, shared map and log sync, Incident/Field
+Commander roles, team codes, Emergency takeover; see
+[backend/README.md](../backend/README.md) "Roles, incidents and missions" and
+`drone/sim.py`). Region: **us-west-2** by default (override with `-c region=`).
+Everything lives in one region and one CDK app.
 
 ---
 
