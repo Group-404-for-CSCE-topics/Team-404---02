@@ -321,7 +321,7 @@ struct DroneControllerView: View {
         if model.drones.isEmpty && !model.loading {
             EmptyStateCard(icon: "antenna.radiowaves.left.and.right",
                            title: "No drones registered",
-                           message: "Register one with npm run register-drone -- SIM-01 in backend/, then start it with python sim.py SIM-01 --manual.")
+                           message: "Register one with npm run register-drone -- SIM-01 in backend/, then start it with python sim.py SIM-01 --home <your lat,lon> --manual.")
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {

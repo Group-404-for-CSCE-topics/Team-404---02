@@ -49,18 +49,25 @@ AWS sends that address a confirmation email for the budget alerts.
 ## Register the simulated drone and fly it
 
 ```bash
-npm run register-drone -- SIM-01
+npm run register-drone -- SIM-01 --region us-east-2
 ```
 
-That writes `drone/certs/SIM-01/` (certificate, private key, config). The
+Use the region you deployed to: the scripts default to us-west-2, and the
+team's stack is in us-east-2. That writes `drone/certs/SIM-01/` (certificate, private key, config). The
 folder is git-ignored; never commit it. Then:
 
 ```bash
 cd ../drone && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 ```bash
-.venv/bin/python sim.py SIM-01 --detections
+.venv/bin/python sim.py SIM-01 --home 39.7392,-104.9903 --detections
 ```
+
+`--home` is the drone's landing pad as latitude,longitude. Use where you are
+(in Google Maps, right-click a spot and click the coordinates to copy them):
+the app's map opens at your location, so a drone anywhere else is off-screen.
+It patrols a 200 m circle centred 300 m north of the pad. For a latitude below
+zero write `--home=-33.8688,151.2093`.
 
 **Phase 1 demo:** in the AWS console open **IoT Core → MQTT test client**,
 subscribe to `mercy/#`, and watch the telemetry (1 Hz), status changes and
@@ -130,7 +137,7 @@ may send commands (the API returns 403 for anyone else).
    or type them into the app's AWS sheet (cloud button on the controller).
 4. Start a drone that waits for the controller instead of patrolling:
    ```bash
-   cd ../drone && .venv/bin/python sim.py SIM-01 --manual
+   cd ../drone && .venv/bin/python sim.py SIM-01 --home <your lat,lon> --manual
    ```
 5. In the app: Fleet → Drone controller → sign in → pick SIM-01 → Take off,
    then fly with the sticks.
