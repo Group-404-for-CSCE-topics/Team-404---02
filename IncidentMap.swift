@@ -194,7 +194,7 @@ extension PrototypeStore {
                                   kind: drone.status == .hovering ? .hoveringDrone : .drone,
                                   coordinate: position,
                                   title: drone.name,
-                                  detail: "\(drone.id) · \(drone.status.rawValue) · batt \(drone.battery)%")
+                                  detail: "\(drone.id) · \(drone.status.rawValue)\(drone.battery.map { " · batt \($0)%" } ?? "")")
         }
     }
 }

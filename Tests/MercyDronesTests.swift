@@ -343,3 +343,60 @@ final class StayingSignedInTests: XCTestCase {
     }
 }
 
+
+final class FleetFeedTests: XCTestCase {
+    private func reported(_ json: String) throws -> ControlledDrone {
+        try CloudAPI.decoder.decode(ControlledDrone.self, from: Data(json.utf8))
+    }
+
+    func testStatusWords() {
+        XCTAssertEqual(DroneStatus(wire: "in_flight", online: true), .inFlight)
+        XCTAssertEqual(DroneStatus(wire: "hovering", online: true), .hovering)
+        XCTAssertEqual(DroneStatus(wire: "docked", online: true), .docked)
+        XCTAssertEqual(DroneStatus(wire: "charging", online: true), .charging)
+        XCTAssertEqual(DroneStatus(wire: "something_new", online: true), .online)
+        XCTAssertEqual(DroneStatus(wire: "in_flight", online: false), .offline)
+    }
+
+    func testAWSReplyBecomesAFleetDrone() throws {
+        let drone = Drone(reported: try reported("""
+            {"droneId":"SIM-01","online":true,"status":"hovering","battery":98.7,"lat":39.7392,"lon":-104.9903}
+            """))
+        XCTAssertEqual(drone, Drone(id: "SIM-01", name: "SIM-01", status: .hovering, battery: 99,
+                                    position: GeoPoint(latitude: 39.7392, longitude: -104.9903)))
+    }
+
+    func testNoFixAndNoBatteryStayUnknown() throws {
+        let drone = Drone(reported: try reported("""
+            {"droneId":"MD-01","online":false,"lat":0,"lon":0}
+            """))
+        XCTAssertEqual(drone.status, .offline)
+        XCTAssertNil(drone.position, "0,0 is no GPS fix, not a spot in the ocean")
+        XCTAssertNil(drone.battery)
+    }
+
+    /// Hands out one scripted reply per poll.
+    private actor Script {
+        var replies: [Result<[ControlledDrone]?, Error>]
+        init(_ replies: [Result<[ControlledDrone]?, Error>]) { self.replies = replies }
+        func next() throws -> [ControlledDrone]? {
+            guard !replies.isEmpty else { throw CancellationError() }
+            return try replies.removeFirst().get()
+        }
+    }
+
+    func testNoSignalKeepsTheFleetAndSigningOutClearsIt() async throws {
+        let one = try reported(#"{"droneId":"SIM-01","online":true,"status":"docked","battery":100}"#)
+        let script = Script([.success([one]), .failure(CloudError.offline), .success([one]),
+                             .failure(CloudError.signedOut), .success(nil)])
+        let feed = CloudFleetFeed(interval: .milliseconds(1)) { try await script.next() }
+
+        var seen: [[String]] = []
+        for await fleet in feed.updates() {
+            seen.append(fleet.map(\.id))
+            if seen.count == 2 { break }
+        }
+        // The offline poll and the unchanged repeat send nothing; signing out empties the fleet.
+        XCTAssertEqual(seen, [["SIM-01"], []])
+    }
+}

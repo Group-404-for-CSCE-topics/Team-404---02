@@ -89,17 +89,8 @@ struct ControlledDrone: Identifiable, Decodable, Equatable {
     var id: String { droneId }
     var isAirborne: Bool { status == "in_flight" || status == "hovering" }
 
-    /// The same wire values the fleet feed maps (docs/backend-plan.md §4).
-    var statusText: String {
-        guard online else { return "Offline" }
-        switch status {
-        case "in_flight": return DroneStatus.inFlight.rawValue
-        case "hovering":  return DroneStatus.hovering.rawValue
-        case "docked":    return DroneStatus.docked.rawValue
-        case "charging":  return DroneStatus.charging.rawValue
-        default:          return "Online"
-        }
-    }
+    /// Same words as the Fleet tab (FleetFeed.swift).
+    var statusText: String { DroneStatus(wire: status, online: online).rawValue }
 }
 
 struct CommandRecord: Identifiable, Decodable, Equatable {

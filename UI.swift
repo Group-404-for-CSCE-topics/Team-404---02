@@ -6,7 +6,7 @@
 //  no camera or payload logic is implemented. The real data is the live map
 //  (IncidentMap.swift), the pins and boundaries responders add to it
 //  (MapAnnotations.swift), the Alerts & log those feed (IncidentLog.swift),
-//  the fleet (FleetFeed.swift), which stays empty until drones are connected,
+//  the fleet (FleetFeed.swift: the drones registered in AWS),
 //  and the drone controller (DroneControllerView.swift, Fleet → Drone
 //  controller), which flies a drone through AWS.
 //
@@ -30,8 +30,8 @@ struct MercyDronesApp: App {
     //   IncidentStore               incident, clock, missions  IncidentSession.swift
     //   IncidentLog / MapAnnotationStore follow the incident and sync through
     //   AWS while signed in with a team role (IncidentStore.connect)
-    //   PrototypeStore(feed:)       live drones                FleetFeed.swift
-    @StateObject private var store = PrototypeStore()
+    //   PrototypeStore(feed:)       live drones from AWS       FleetFeed.swift
+    @StateObject private var store: PrototypeStore
     @StateObject private var log: IncidentLog
     @StateObject private var annotations: MapAnnotationStore
     @StateObject private var location = LocationService()
@@ -50,6 +50,7 @@ struct MercyDronesApp: App {
         _log = StateObject(wrappedValue: log)
         _annotations = StateObject(wrappedValue: annotations)
         _account = StateObject(wrappedValue: account)
+        _store = StateObject(wrappedValue: PrototypeStore(feed: CloudFleetFeed.aws(account: account)))
         _incidents = StateObject(wrappedValue: incidents)
     }
 
@@ -149,12 +150,17 @@ enum DroneStatus: String {
     case hovering = "Hovering"
     case docked = "Docked"
     case charging = "Charging"
+    /// Connected, reporting a status this app doesn't know.
+    case online = "Online"
+    /// Not connected to AWS. Its last reported position stays on the map.
+    case offline = "Offline"
 
     var color: Color {
         switch self {
         case .inFlight, .hovering: return Theme.green
-        case .docked:              return Theme.blue
+        case .docked, .online:     return Theme.blue
         case .charging:            return Theme.warning
+        case .offline:             return Theme.textSecondary
         }
     }
 
@@ -165,7 +171,8 @@ struct Drone: Identifiable, Equatable {
     let id: String
     var name: String
     var status: DroneStatus
-    var battery: Int
+    /// Percent, or nil if the drone hasn't reported it.
+    var battery: Int?
     /// Last reported location. Drones without one stay off the map.
     var position: GeoPoint? = nil
 }
@@ -173,7 +180,7 @@ struct Drone: Identifiable, Equatable {
 /// State shared across tabs: the fleet (drone callsigns show up everywhere),
 /// the selected tab and the rename sheet.
 final class PrototypeStore: ObservableObject {
-    /// Whatever `feed` last reported. Empty until a fleet link is connected.
+    /// Whatever `feed` last reported: the drones registered in AWS.
     @Published private(set) var drones: [Drone] = []
     @Published var selectedTab: AppTab = .fleet
     @Published var renaming: Drone?
@@ -542,6 +549,16 @@ struct FleetView: View {
         "\(store.drones.count) drone\(store.drones.count == 1 ? "" : "s")"
     }
 
+    private var emptyMessage: String {
+        if !account.isSignedIn {
+            return "Sign in (Fleet → Drone controller) to see your team's drones, live from AWS."
+        }
+        if account.profile != nil && !account.isOnTeam {
+            return "Join the team with a code from a commander (Team tab) to see its drones."
+        }
+        return "No drones are registered with AWS yet. Register one with npm run register-drone in backend/; it shows up here within a few seconds."
+    }
+
     private var matches: [Drone] {
         let query = search.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return store.drones }
@@ -554,8 +571,8 @@ struct FleetView: View {
         ScreenScaffold(title: "Fleet", subtitle: "\(countText) · station 12") {
             if store.drones.isEmpty {
                 EmptyStateCard(icon: "airplane.circle",
-                               title: "No drones connected",
-                               message: "Drones show up here with live status and battery once the fleet link is connected.")
+                               title: "No drones yet",
+                               message: emptyMessage)
             } else {
                 HStack(spacing: 10) {
                     HStack {
@@ -653,13 +670,22 @@ struct DroneCard: View {
             }
 
             HStack(spacing: 8) {
-                Image(systemName: drone.battery < 30 ? "battery.25" : "battery.75")
-                    .foregroundColor(drone.battery < 30 ? Theme.warning : Theme.green)
-                BatteryBar(level: drone.battery)
-                Text("\(drone.battery)%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(Theme.textSecondary)
+                if let battery = drone.battery {
+                    Image(systemName: battery < 30 ? "battery.25" : "battery.75")
+                        .foregroundColor(battery < 30 ? Theme.warning : Theme.green)
+                    BatteryBar(level: battery)
+                    Text("\(battery)%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(Theme.textSecondary)
+                } else {
+                    Image(systemName: "battery.0").foregroundColor(Theme.textSecondary)
+                    Text("Battery not reported")
+                        .font(.caption)
+                        .foregroundColor(Theme.textSecondary)
+                    Spacer()
+                }
             }
+            .opacity(drone.status == .offline ? 0.55 : 1)
         }
     }
 }
