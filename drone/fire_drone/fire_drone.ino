@@ -1,11 +1,19 @@
 #include <Arduino.h>
 #include <Fire_Model_inferencing.h>
-#include <WebSocketsClient.h>
+#include <PubSubClient.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 
+#include "aws.h"
 #include "edge-impulse-sdk/dsp/image/image.hpp"
-
 #include "esp_camera.h"
+
+#define THINGNAME "fire_board"
+#define AWS_IOT_PUBLISH_TOPIC "esp32/pub"
+#define AWS_IOT_SUBSCRIBE_TOPIC "esp32/sub"
+
+WiFiClientSecure net = WiFiClientSecure();
+PubSubClient client(net);
 
 //#define CAMERA_MODEL_ESP_EYE
 #define CAMERA_MODEL_AI_THINKER // By default includes PSRAM
@@ -60,10 +68,6 @@ static bool debug_nn = false; // Set this to true to see e.g. features generated
 static bool is_initialised = false;
 uint8_t *snapshot_buf; //points to the output of the capture
 
-const char* HOTSPOT_SSID = "Justin's S25";
-const char* HOTSPOT_PWD = "Q@zp1mxcvbn";
-WebSocketsClient webSocket;
-
 static camera_config_t camera_config = {
     .pin_pwdn = PWDN_GPIO_NUM,
     .pin_reset = RESET_GPIO_NUM,
@@ -101,29 +105,47 @@ bool ei_camera_init(void);
 void ei_camera_deinit(void);
 bool ei_camera_capture(uint32_t img_width, uint32_t img_height, uint8_t *out_buf);
 
-void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
-    switch(type) {
-        case WStype_DISCONNECTED:
-            Serial.println("[WSc] Disconnected!");
-            break;
-        case WStype_CONNECTED:
-            Serial.printf("[WSc] Connected to url: %s\n", payload);
-            webSocket.sendTXT("Hello from ESP32!");
-            break;
-        case WStype_TEXT:
-            Serial.printf("[WSc] Received text: %s\n", payload);
-            break;
-        case WStype_BIN:
-            Serial.printf("[WSc] Received binary length: %u\n", length);
-            break;
+void onAWSMessage(char* topic, byte* payload, unsigned int length) {
+    Serial.print("Incoming message on [");
+    Serial.print(topic);
+    Serial.print("]: ");
+    for (unsigned int i = 0; i < length; i++) {
+        Serial.print((char)payload[i]);
     }
+    Serial.println();
+}
+
+void awsConnect() {
+    net.setCACert(AWS_CERT_CA);
+    net.setCertificate(AWS_CERT_CRT);
+    net.setPrivateKey(AWS_CERT_PRIVATE);
+
+    // Connect to the MQTT broker on the AWS endpoint
+    client.setServer(AWS_IOT_ENDPOINT, 8883);
+    client.setCallback(onAWSMessage);
+
+    Serial.print("Connecting to AWS IoT");
+    while (!client.connect(THINGNAME)) {
+        Serial.print("Failed, rc=");
+        Serial.print(client.state());
+        Serial.println(" retrying in 2 seconds...");
+        delay(2000);
+    }
+
+    if (!client.connected()) {
+        Serial.println("\nAWS IoT Timeout!");
+        return;
+    }
+
+    // Subscribe to a topic
+    client.subscribe(AWS_IOT_SUBSCRIBE_TOPIC);
+    Serial.println("\nAWS IoT Connected!");
 }
 
 void setup() {
     Serial.begin(115200);
-    WiFi.begin(HOTSPOT_SSID, HOTSPOT_PWD);
 
-    Serial.println("Drone Sketch has successfully initialized...");
+    Serial.println("Starting camera...");
     if (ei_camera_init() == false) {
         ei_printf("Failed to initialize Camera\r\n");
     }
@@ -131,12 +153,22 @@ void setup() {
         ei_printf("Camera initialized\r\n");
     }
 
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(HOTSPOT_SSID, HOTSPOT_PWD);
+
+    Serial.print("Connecting to Wi-Fi");
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.print("\nWi-Fi connected! IP: ");
+    Serial.println(WiFi.localIP());
+    awsConnect();
+
+    Serial.println("Drone Sketch has successfully initialized...");
+
     ei_printf("\nStarting continuous Edge Impulse inference & Web Server demo momentarily...\n");
     ei_sleep(2000);
-
-    webSocket.begin("TBD");
-    webSocket.onEvent(onWebSocketEvent);
-    webSocket.setReconnectInterval(5000);
 }
 
 void loop() {
@@ -186,6 +218,12 @@ void loop() {
                 bb.y,
                 bb.width,
                 bb.height);
+        
+        String label = String(bb.label);
+        if ((label == "fire" && bb.value >= 0.60) || (label == "other" && bb.value >= 0.70)) {
+            client.publish(AWS_IOT_PUBLISH_TOPIC, "Detected fire");
+            ei_printf("Sent fire detection to AWS.");
+        }
     }
 
     // Print the prediction results
