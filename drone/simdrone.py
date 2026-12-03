@@ -16,13 +16,11 @@ from dronecore import (AIRBORNE, CHARGING, DOCKED, GEOFENCE_M, HOVERING, IN_FLIG
                        MIN_ALT_M, M_PER_DEG, Command, CommandBook, DroneMessages, Move, bearing_deg, distance_m, iso,
                        offset, parse_iso)
 
-__all__ = ["SimDrone", "SITE", "HOME", "GEOFENCE_M", "AIRBORNE", "IN_FLIGHT", "HOVERING", "DOCKED", "CHARGING",
+__all__ = ["SimDrone", "parse_point", "GEOFENCE_M", "AIRBORNE", "IN_FLIGHT", "HOVERING", "DOCKED", "CHARGING",
            "MIN_ALT_M", "MAX_ALT_M", "M_PER_DEG", "iso", "parse_iso", "offset", "distance_m", "bearing_deg"]
 
-# Same point the app's map opens on (IncidentSite.center in IncidentMap.swift).
-SITE = (34.0502, -118.2403)
-# Docking pad about 300 m south of the site.
-HOME = (34.0475, -118.2403)
+# The drone patrols a circle centred this far north of its pad (sim.py --home).
+SITE_NORTH_OF_HOME_M = 300.0
 
 CRUISE_ALT_M = 40.0
 CRUISE_SPEED_MPS = 6.0
@@ -30,12 +28,24 @@ CLIMB_MPS = 3.0
 ORBIT_RADIUS_M = 200.0
 RETURN_AT_BATTERY = 35.0  # leaves ~15 % on landing from the far side of the orbit
 ARRIVED_M = 3.0
-PAD_M = 10.0  # it only charges when landed this close to HOME
+PAD_M = 10.0  # it only charges when landed this close to home
+
+
+def parse_point(text: str) -> Tuple[float, float]:
+    """ "39.7392,-104.9903" -> (39.7392, -104.9903). Raises ValueError."""
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 2:
+        raise ValueError("expected LAT,LON, e.g. 39.7392,-104.9903")
+    lat, lon = float(parts[0]), float(parts[1])
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat, lon) == (0.0, 0.0):
+        raise ValueError("latitude must be -90..90 and longitude -180..180")
+    return lat, lon
 
 
 @dataclass
 class SimDrone(DroneMessages):
     drone_id: str
+    home: Tuple[float, float]  # the landing pad, where it starts, charges and returns to
     incident_id: str = "default"
     drain_per_s: float = 0.2  # % battery per second airborne (~6 min flights)
     charge_per_s: float = 2.0  # % per second on the pad
@@ -45,8 +55,8 @@ class SimDrone(DroneMessages):
     auto_launch: bool = True
     rng: random.Random = field(default_factory=random.Random)
 
-    lat: float = HOME[0]
-    lon: float = HOME[1]
+    lat: float = field(init=False)
+    lon: float = field(init=False)
     alt_m: float = 0.0
     heading_deg: float = 0.0
     speed_mps: float = 0.0
@@ -57,7 +67,7 @@ class SimDrone(DroneMessages):
 
     target: Optional[Tuple[float, float, float]] = None
     hover_until: Optional[float] = None
-    orbit_angle: float = math.pi  # start on the south side, nearest HOME
+    orbit_angle: float = math.pi  # start on the south side, nearest home
     next_track_id: int = 1
     forced_return: bool = False  # low battery: the pilot can't fly it any more
 
@@ -74,6 +84,12 @@ class SimDrone(DroneMessages):
 
     def __post_init__(self) -> None:
         self.book = CommandBook(self.drone_id)
+        self.lat, self.lon = self.home
+
+    @property
+    def site(self) -> Tuple[float, float]:
+        """Centre of the patrol circle."""
+        return offset(*self.home, SITE_NORTH_OF_HOME_M, 0.0)
 
     # ------------------------------------------------------------- flight
 
@@ -115,7 +131,7 @@ class SimDrone(DroneMessages):
                 self._touch_down()
                 return
         elif self.mode == "return":
-            if self._fly_toward(HOME, dt):
+            if self._fly_toward(self.home, dt):
                 # Over the pad: land.
                 self._climb_toward(0.0, dt)
                 self.speed_mps = 0.0
@@ -134,7 +150,7 @@ class SimDrone(DroneMessages):
 
     def _ground(self, dt: float) -> None:
         self.speed_mps = 0.0
-        if self.battery < 100.0 and distance_m(self.position, HOME) <= PAD_M:
+        if self.battery < 100.0 and distance_m(self.position, self.home) <= PAD_M:
             self.status = CHARGING
             self.battery = min(100.0, self.battery + self.charge_per_s * dt)
         else:
@@ -144,7 +160,7 @@ class SimDrone(DroneMessages):
 
     def _patrol(self, dt: float, now: float) -> None:
         self._climb_toward(CRUISE_ALT_M, dt)
-        point = offset(*SITE, ORBIT_RADIUS_M * math.cos(self.orbit_angle), ORBIT_RADIUS_M * math.sin(self.orbit_angle))
+        point = offset(*self.site, ORBIT_RADIUS_M * math.cos(self.orbit_angle), ORBIT_RADIUS_M * math.sin(self.orbit_angle))
         if self._fly_toward(point, dt) or distance_m(self.position, point) < 20:
             # On the circle: keep sliding the target round it.
             self.orbit_angle = (self.orbit_angle + CRUISE_SPEED_MPS * dt / ORBIT_RADIUS_M) % (2 * math.pi)
@@ -163,7 +179,8 @@ class SimDrone(DroneMessages):
         north = (m.forward_mps * math.cos(rad) - m.right_mps * math.sin(rad)) * dt
         east = (m.forward_mps * math.sin(rad) + m.right_mps * math.cos(rad)) * dt
         moved = offset(self.lat, self.lon, north, east)
-        if distance_m(HOME, moved) <= GEOFENCE_M or distance_m(HOME, moved) < distance_m(HOME, self.position):
+        home = self.home
+        if distance_m(home, moved) <= GEOFENCE_M or distance_m(home, moved) < distance_m(home, self.position):
             self.lat, self.lon = moved
             self.speed_mps = math.hypot(m.forward_mps, m.right_mps)
         else:
@@ -221,7 +238,7 @@ class SimDrone(DroneMessages):
         """Validates and applies one command; returns the ack to publish.
         A repeated commandId (QoS 1 redelivery) gets its original ack back
         and is not applied twice."""
-        return self.book.handle(payload, now, HOME, self._apply)
+        return self.book.handle(payload, now, self.home, self._apply)
 
     def _apply(self, command: Command, now: float) -> Tuple[str, Optional[str]]:
         kind = command.type

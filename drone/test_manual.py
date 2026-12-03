@@ -13,9 +13,10 @@ from adapters.mavlink import (MAV_CMD_COMPONENT_ARM_DISARM, MAV_CMD_DO_SET_MODE,
 from adapters.serial_line import SerialLineAdapter
 from dronecore import MANUAL_FLOOR_M, MAX_YAW_DEG_S
 from hwdrone import HardwareDrone
-from simdrone import AIRBORNE, DOCKED, GEOFENCE_M, HOME, HOVERING, IN_FLIGHT, SimDrone, distance_m, iso, offset
+from simdrone import AIRBORNE, DOCKED, GEOFENCE_M, HOVERING, IN_FLIGHT, SimDrone, distance_m, iso, offset
 
 T0 = 1_763_290_000.0
+HOME = (39.7392, -104.9903)  # any landing pad; sim.py takes it from --home
 _ids = iter(range(1, 1_000_000))
 
 
@@ -40,7 +41,7 @@ def run(drone, seconds, start, dt=0.25):
 
 
 def flying_sim(alt=20.0):
-    drone = SimDrone("SIM-01", rng=random.Random(1), auto_launch=False)
+    drone = SimDrone("SIM-01", HOME, rng=random.Random(1), auto_launch=False)
     ack = drone.handle_command(command("takeoff", altM=alt), T0)
     assert ack["result"] == "accepted", ack
     run(drone, 15, T0)
@@ -49,7 +50,7 @@ def flying_sim(alt=20.0):
 
 class SimManualFlight(unittest.TestCase):
     def test_manual_mode_waits_on_the_pad(self):
-        drone = SimDrone("SIM-01", auto_launch=False)
+        drone = SimDrone("SIM-01", HOME, auto_launch=False)
         run(drone, 30, T0)
         self.assertEqual(drone.status, DOCKED)
 
@@ -160,7 +161,7 @@ class SimManualFlight(unittest.TestCase):
         self.assertEqual(ack["reason"], "battery low: returning home")
 
     def test_move_and_land_rejected_on_the_ground(self):
-        drone = SimDrone("SIM-01", auto_launch=False)
+        drone = SimDrone("SIM-01", HOME, auto_launch=False)
         self.assertEqual(drone.handle_command(move(forward=1), T0)["reason"], "on the ground: take off first")
         self.assertEqual(drone.handle_command(command("land"), T0)["reason"], "already on the ground")
 
@@ -334,14 +335,14 @@ class Mavlink(unittest.TestCase):
         self.assertEqual((takeoff[3], takeoff[11]), (MAV_CMD_NAV_TAKEOFF, 10))
 
     def test_state_from_telemetry(self):
-        self.fc.on_message(msg("GLOBAL_POSITION_INT", lat=340475000, lon=-1182403000, relative_alt=12500,
+        self.fc.on_message(msg("GLOBAL_POSITION_INT", lat=397392000, lon=-1049903000, relative_alt=12500,
                                vx=300, vy=400, hdg=9000))
         self.fc.on_message(msg("SYS_STATUS", battery_remaining=77))
         self.fc.on_message(msg("EXTENDED_SYS_STATE", landed_state=2))
         self.fc.on_message(msg("HEARTBEAT", src=(255, 190), base_mode=0, custom_mode=0))  # a GCS: ignored
         s = self.fc.state()
         self.assertEqual((s.lat, s.lon, s.alt_m, s.speed_mps, s.heading_deg, s.battery, s.in_air),
-                         (34.0475, -118.2403, 12.5, 5.0, 90.0, 77.0, True))
+                         (39.7392, -104.9903, 12.5, 5.0, 90.0, 77.0, True))
 
     def test_unknown_mode_is_a_clear_refusal(self):
         self.link.mode_mapping = lambda: {}
@@ -357,23 +358,23 @@ class SerialLine(unittest.TestCase):
     def test_commands_are_plain_lines(self):
         self.fc.takeoff(12)
         self.fc.set_velocity(2, -1.5, 0.5, -30)
-        self.fc.goto(34.0475, -118.2403, 40)
+        self.fc.goto(39.7392, -104.9903, 40)
         self.fc.hold()
         self.assertEqual(b"".join(self.written).decode().splitlines(), [
             "TAKEOFF 12.0",
             "VEL 2.00 -1.50 0.50 -30.00",
-            "GOTO 34.0475000 -118.2403000 40.0",
+            "GOTO 39.7392000 -104.9903000 40.0",
             "HOLD",
         ])
 
     def test_state_lines_are_parsed_and_junk_ignored(self):
-        self.fc.on_line("STATE 34.0475 -118.2403 12.5 370 3.2 64 1 1")
-        self.fc.on_line("HOMEPOS 34.0475 -118.2403")
+        self.fc.on_line("STATE 39.7392 -104.9903 12.5 370 3.2 64 1 1")
+        self.fc.on_line(f"HOMEPOS {HOME[0]} {HOME[1]}")
         self.fc.on_line("STATE garbage")
         self.fc.on_line("ERR on the ground")
         s = self.fc.state()
         self.assertEqual((s.alt_m, s.heading_deg, s.battery, s.armed, s.in_air, s.home),
-                         (12.5, 10.0, 64.0, True, True, (34.0475, -118.2403)))
+                         (12.5, 10.0, 64.0, True, True, (39.7392, -104.9903)))
         self.assertEqual(self.fc.last_error, "on the ground")
 
 

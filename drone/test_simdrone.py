@@ -5,10 +5,11 @@ import random
 import re
 import unittest
 
-from simdrone import (AIRBORNE, CHARGING, DOCKED, GEOFENCE_M, HOME, HOVERING, IN_FLIGHT, SITE, SimDrone,
+from simdrone import (AIRBORNE, CHARGING, DOCKED, GEOFENCE_M, HOVERING, IN_FLIGHT, SimDrone,
                       distance_m, iso, offset)
 
 T0 = 1_763_290_000.0
+HOME = (39.7392, -104.9903)  # any landing pad; sim.py takes it from --home
 ISO_WHOLE_SECONDS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
 
@@ -28,13 +29,13 @@ def run(drone, seconds, start=T0, dt=0.5):
 
 class Flight(unittest.TestCase):
     def setUp(self):
-        self.drone = SimDrone("SIM-01", rng=random.Random(7))
+        self.drone = SimDrone("SIM-01", HOME, rng=random.Random(7))
 
     def test_takes_off_from_a_full_battery_and_patrols_the_site(self):
         run(self.drone, 120)
         self.assertIn(self.drone.status, AIRBORNE)
         self.assertAlmostEqual(self.drone.alt_m, 40.0)
-        self.assertLess(distance_m(self.drone.position, SITE), 260)
+        self.assertLess(distance_m(self.drone.position, self.drone.site), 260)
 
     def test_low_battery_returns_home_lands_and_charges(self):
         # Default drain: 35 % must be enough to get home from the far side of the orbit.
@@ -63,7 +64,7 @@ class Flight(unittest.TestCase):
 
 class Messages(unittest.TestCase):
     def setUp(self):
-        self.drone = SimDrone("SIM-01", rng=random.Random(1), detection_every_s=1.0)
+        self.drone = SimDrone("SIM-01", HOME, rng=random.Random(1), detection_every_s=1.0)
         run(self.drone, 30)
 
     def test_telemetry_matches_the_wire_format_and_stays_small(self):
@@ -89,8 +90,8 @@ class Messages(unittest.TestCase):
         self.assertRegex(self.drone.shadow_update(T0)["state"]["reported"]["lastSeen"], ISO_WHOLE_SECONDS)
 
     def test_no_detections_on_the_ground_or_when_disabled(self):
-        self.assertIsNone(SimDrone("X", detection_every_s=0.001).maybe_detection(1, T0))
-        quiet = SimDrone("X", detection_every_s=0)
+        self.assertIsNone(SimDrone("X", HOME, detection_every_s=0.001).maybe_detection(1, T0))
+        quiet = SimDrone("X", HOME, detection_every_s=0)
         quiet.take_off()
         self.assertIsNone(quiet.maybe_detection(1, T0))
 
@@ -109,7 +110,7 @@ class Messages(unittest.TestCase):
 
 class Commands(unittest.TestCase):
     def setUp(self):
-        self.drone = SimDrone("SIM-01", rng=random.Random(3))
+        self.drone = SimDrone("SIM-01", HOME, rng=random.Random(3))
         self.drone.take_off()
 
     def ack(self, payload, now=T0):
@@ -129,7 +130,7 @@ class Commands(unittest.TestCase):
         run(self.drone, 300, start=T0 + 60)
         self.assertEqual(self.drone.status, DOCKED)  # charged, but not relaunched
         self.assertLess(distance_m(self.drone.position, HOME), 3.1)
-        ack = self.ack(command(commandId="c2", type="goto", lat=SITE[0], lon=SITE[1],
+        ack = self.ack(command(commandId="c2", type="goto", lat=self.drone.site[0], lon=self.drone.site[1],
                                expiresAt=iso(T0 + 400)), T0 + 360)
         self.assertEqual(ack["result"], "accepted")
         self.assertIn(self.drone.status, AIRBORNE)
@@ -153,13 +154,13 @@ class Commands(unittest.TestCase):
         }
         for payload, reason in cases.items():
             with self.subTest(reason=reason):
-                fresh = SimDrone("SIM-01")
+                fresh = SimDrone("SIM-01", HOME)
                 fresh.take_off()
                 ack = fresh.handle_command(payload, T0)
                 self.assertEqual((ack["result"], ack["reason"]), ("rejected", reason))
 
     def test_ground_only_rejections(self):
-        grounded = SimDrone("SIM-01")
+        grounded = SimDrone("SIM-01", HOME)
         self.assertEqual(grounded.handle_command(command(type="return_home"), T0)["reason"], "already on the ground")
 
     def test_redelivered_command_returns_the_same_ack_and_is_not_reapplied(self):
